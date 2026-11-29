@@ -5902,13 +5902,17 @@ internal static unsafe partial class SequenceRanges
         => string.Join(" OR ", columns.Select(c => ColumnCheck(check, c.Name, c.Type, c.Sequences, row)));
 
     /// <summary>
-    /// Writes the condition the guard checks an updated row under, which checks only a value the update changes.
+    /// Writes the condition the guard checks an updated row under, which checks only a value the update changes. The
+    /// old and new values are compared by the type's equality function rather than an operator, whose lookup would
+    /// leave PostgreSQL's cache of operators in the session: a check is strict, so a null on either side, which the
+    /// comparison doesn't call equal, checks nothing either.
     /// </summary>
     /// <param name="columns">The columns, by quoted name, with the type each value is checked as.</param>
     /// <returns>The condition, with the row's versions as OLD and NEW.</returns>
     internal static string UpdateCondition(List<(string Name, string Type, List<string> Sequences)> columns)
         => string.Join(" OR ", columns.Select(c =>
-            $"(OLD.{c.Name} IS DISTINCT FROM NEW.{c.Name} AND {ColumnCheck("worf.sequence_range_check_update", c.Name, c.Type, c.Sequences)})"));
+            $"(pg_catalog.{(c.Type == "numeric" ? "numeric_eq" : "int8eq")}(OLD.{c.Name}::{c.Type}, NEW.{c.Name}::{c.Type}) IS NOT TRUE AND " +
+            $"{ColumnCheck("worf.sequence_range_check_update", c.Name, c.Type, c.Sequences)})"));
 
     /// <summary>
     /// Lists the managed sequences a column uses: those its defaults name by oid, and those a name a default gives as

@@ -24,6 +24,18 @@ internal sealed class WorfSettledInsert
     internal required long Hash { get; init; }
 
     /// <summary>
+    /// Gets the statement's own text, for one that ran on its own, which the client sends again and PostgreSQL plans
+    /// again each time, or null.
+    /// </summary>
+    internal byte[]? Bytes { get; init; }
+
+    /// <summary>
+    /// Gets the shape of the statement's plan, for one that ran on its own whose values are plain, which another
+    /// statement whose values differ but whose plan has that shape goes by too, or null.
+    /// </summary>
+    internal long[]? Shape { get; init; }
+
+    /// <summary>
     /// Gets how often a table, a type, a function or a schema had changed, and the blocks, as the statement ran.
     /// </summary>
     internal required (long Tables, long Blocks, long Local) Stamp { get; init; }
