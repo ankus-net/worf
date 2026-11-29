@@ -295,6 +295,9 @@ internal static unsafe partial class Executor
         QueryCompletion* qc)
     {
         NoteSingleUserStart();
+#if ANKUS_PG15
+        SequenceRangeGuard.TakeOffEndCallback();
+#endif
         Node* parsetree = pstmt->utilityStmt;
 
         // A copy of a table's index on this node alone, which CREATE TABLE ... LIKE builds as a statement of its own, is
@@ -731,6 +734,10 @@ internal static unsafe partial class Executor
             s_hookFailure = null;
             throw new InvalidOperationException("worf's fmgr hook failed.", failure);
         }
+
+#if ANKUS_PG15
+        SequenceRangeGuard.TakeOffEndCallback();
+#endif
 
         // worf's own statements are small and gain nothing from JIT, which a low jit_above_cost has PostgreSQL compile
         // them with. One that runs as a session ends, as worf's look at each temporary object PostgreSQL then drops,

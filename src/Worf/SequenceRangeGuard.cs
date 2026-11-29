@@ -6687,10 +6687,25 @@ internal static partial class SequenceRangeGuard
     private static void RegisterCounted() => RegisterEnd();
 
 #if ANKUS_PG15
-    // Whether the transaction callback is on. PostgreSQL 15 reads a callback's entry in its list after the callback
-    // returns, so the callback can't take itself off: once on, it stays on, and passes over the transactions that
-    // took nothing.
+    // Whether the transaction callback is on, and whether it runs. PostgreSQL 15 reads a callback's entry in its list
+    // after the callback returns, so the callback can't take itself off: it stays on past the transaction that took
+    // it, passing over the events it sees then, until the next statement starts and takes it off.
     private static bool s_endCallbackOn;
+    private static bool s_endCallbackRuns;
+
+    /// <summary>
+    /// Takes the transaction callback off once the transaction that took it has ended, as the next statement starts,
+    /// where PostgreSQL 15 isn't running its callbacks: left on, each later transaction would call into worf twice
+    /// as it ends, for nothing.
+    /// </summary>
+    internal static unsafe void TakeOffEndCallback()
+    {
+        if (s_endCallbackOn && !s_endRegistered && !s_endCallbackRuns)
+        {
+            s_endCallbackOn = false;
+            NativeMethods.UnregisterXactCallback(EndCallback, null);
+        }
+    }
 #endif
 
     // Has the transaction forget, as it ends, what the guard notes of the statements that draw in it, and a
@@ -6737,6 +6752,20 @@ internal static partial class SequenceRangeGuard
             return;
         }
 
+        s_endCallbackRuns = true;
+        try
+        {
+            EndTransaction(xactEvent);
+        }
+        finally
+        {
+            s_endCallbackRuns = false;
+        }
+    }
+
+    // Does what TransactionEnding does once it has seen that the transaction took the callbacks.
+    private static unsafe void EndTransaction(XactEvent xactEvent)
+    {
 #endif
         if (xactEvent == XactEvent.XACT_EVENT_PRE_PREPARE)
         {
