@@ -139,6 +139,14 @@ internal static class SequenceRangeExchange
         uint senderId = root.GetProperty("node_id").GetUInt32();
         string slot = root.GetProperty("slot").GetWorfString() ?? "";
 
+        // Each error and message of the call says what it was doing then, since how far into the call, and how long it
+        // waited for this node's turn, so that a call that runs out of time tells where its time went (2903).
+        string caller = root.TryGetProperty("node_name", out JsonElement callerName) && callerName.ValueKind == JsonValueKind.String
+            ? callerName.GetWorfString() ?? senderId.ToString(CultureInfo.InvariantCulture)
+            : senderId.ToString(CultureInfo.InvariantCulture);
+        long turnWaited = 0;
+        using PgErrorContext context = PgErrorContext.Push(CallPhase(caller, "checking its slot", turnWaited));
+
         // A subscriber that drops its subscription leaves the slot, if it ever called through it, and this node's fences no
         // longer wait on it. One whose sync has just made the slot joins through it, binding it before anything streams it,
         // so that this node, though a backup restores it from before the subscriber's first call, still knows the node calls
@@ -179,6 +187,8 @@ internal static class SequenceRangeExchange
         // works as slowly as the host makes it (2903). It answers instead that the turn didn't come, having taken
         // nothing in, and the caller asks again soon, sending the same. A subscriber that leaves is told once, and
         // waits for the turn as long as its call has.
+        context.Text = CallPhase(caller, "waiting for this node's turn", turnWaited);
+        long turnFrom = Worker.GetCurrentTimestamp();
         if (leaving || CallTimeThird() is not long turnBy)
         {
             TakeTurn();
@@ -188,6 +198,9 @@ internal static class SequenceRangeExchange
             WorfLog.Debug1($"sequence range exchange with node {senderId} found this node's turn taken for a third of the call's time");
             return """{"turn":false}""";
         }
+
+        turnWaited = Worker.GetCurrentTimestamp() - turnFrom;
+        context.Text = CallPhase(caller, "taking in its message", turnWaited);
 
         if (leaving)
         {
@@ -199,9 +212,25 @@ internal static class SequenceRangeExchange
         (ulong floor, bool compared) = CallFloor(slot, senderId, node.Node.Id, SenderStart(root).Start);
         _ = Process(node, root, senderId, root.GetProperty("node_name").GetWorfString() ?? "", true, floor, compared);
 
+        context.Text = CallPhase(caller, "making its reply", turnWaited);
         (string reply, List<Guid> refusals) = Build(node, senderId, null);
         AcknowledgeRefusals(refusals);
         return reply;
+    }
+
+    // The line a call's errors and messages carry: what it is doing, since how far into the call, and how long it
+    // waited for this node's turn.
+    private static string CallPhase(string caller, string phase, long turnWaited)
+    {
+        long started;
+        unsafe
+        {
+            started = NativeMethods.GetCurrentStatementStartTimestamp();
+        }
+
+        long into = (Worker.GetCurrentTimestamp() - started) / 1000;
+        string waited = turnWaited > 0 ? $", having waited {(turnWaited / 1000).ToString(CultureInfo.InvariantCulture)} ms for this node's turn" : "";
+        return Worf.Shown($"sequence range exchange call from node {caller}, {phase} since {into.ToString(CultureInfo.InvariantCulture)} ms into the call{waited}");
     }
 
     // At most this many of the neighbors a message names, the sender's or the recipient's, are taken in.

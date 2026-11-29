@@ -306,6 +306,8 @@ See [Sequence ranges](../sequence-ranges/).
   Inserts near the end of a block wait for the switch to the next block: up to
   twice this long, plus `worf.sequence_range_offline_wait`, if the next block
   hasn't arrived or a switch failed, and otherwise until the switch is done.
+  A call that runs out of time logs, on the node it called, what it was doing,
+  since how far into the call, and how long it waited for that node's turn.
   The default is `10s`.
 
 - `worf.sequence_range_offline_wait`

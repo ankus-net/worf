@@ -165,12 +165,13 @@ internal static partial class SequenceRangeGuard
     // again once a function changes.
     private static readonly Dictionary<long, bool> s_checksUnnamed = [];
 
-    // The sequences the calls of nextval of statements name, by the statements' text and the search path, read again once
-    // a table, a type, a constraint or a function changes, or the managed sequences do.
-    private static readonly Dictionary<(string Text, string Path, uint User), HashSet<uint>> s_namedByText = [];
+    // The calls of nextval statements' plans make, by the statements' text, the search path and the role they run as,
+    // read again once a table, a type, a constraint or a function changes, or the managed sequences do.
+    private static readonly WorfTextCache<(HashSet<uint> Called, int Calls, bool Unnamed)> s_drawsByText = new();
 
-    // The calls of nextval statements' plans make, kept as the sequences they name are.
-    private static readonly Dictionary<(string Text, string Path, uint User), (HashSet<uint> Called, int Calls, bool Unnamed)> s_drawsByText = [];
+    // Whether each domain's CHECKs call only PostgreSQL's own functions, none that draws or checks a value against a
+    // type given as a value, and coerce to no other domain, read again once a type or a function changes.
+    private static readonly Dictionary<uint, bool> s_inertDomains = [];
 
     // The managed sequences the CHECK constraints, trigger conditions, defaults and column domains of the tables each
     // native subscription writes draw from, by the subscription, or null where one of them doesn't name its sequence,
@@ -232,14 +233,93 @@ internal static partial class SequenceRangeGuard
     [PgNativeCallback(nameof(PrivilegeInvalidated))]
     private static partial SyscacheCallbackFunction PrivilegeCallback { get; }
 
+    // The callbacks a transaction that left notes in shared memory takes, for as long as it runs: they cost every
+    // event of the transaction a call into worf, and the transactions after it nothing.
+    [PgNativeCallback(nameof(TransactionEnding))]
+    private static partial XactCallback EndCallback { get; }
+
+    [PgNativeCallback(nameof(SubtransactionEnding))]
+    private static partial SubXactCallback SubtransactionEndCallback { get; }
+
     // Whether each table has the guard's triggers, which only tables numbered by a managed sequence have, and a trigger
     // that takes arguments, which may name a sequence it draws from, as of the versions of the shared and this backend's
     // counters it was looked up at.
     private static readonly Dictionary<uint, (bool Guarded, bool Argued)> s_guarded = [];
     private static (long Version, long Local) s_guardedAt = (-1, -1);
 
-    // Whether the transaction has taken on the callbacks that forget, as it ends, what the guard notes of its statements.
+    // Whether the transaction has taken on the callbacks that forget, as it ends, what the guard notes of its statements,
+    // and those that forget, or pass on, what it notes of a subtransaction as that ends.
     private static bool s_endRegistered;
+    private static bool s_subtransactionsRegistered;
+
+    // The transaction whose statements left notes of their own in this backend, and nothing in shared memory, without
+    // the callbacks: the notes are forgotten as the guard next runs in another, as the callbacks would have.
+    private static uint s_localTransaction;
+
+    // Notes that the transaction's statements leave notes of their own, which a later transaction forgets.
+    private static void NoteLocalState()
+    {
+        CatchUpTransaction();
+        if (!s_endRegistered)
+        {
+            s_localTransaction = Lxid();
+        }
+    }
+
+    // Forgets what an earlier transaction's statements noted of their own, as its end would have, once the guard runs
+    // in another transaction: a transaction that noted nothing in shared memory takes no callbacks.
+    private static void CatchUpTransaction()
+    {
+        if (s_localTransaction != 0 && s_localTransaction != Lxid())
+        {
+            ForgetStatements(true);
+        }
+    }
+
+    // The transaction the guard last saw a statement start in, and when, as transactions go, the conditions it built
+    // last ran.
+    private static uint s_transactionSeen;
+    private static long s_transactionsSeen;
+    private static long s_conditionsUsedAt;
+
+    // How many transactions of a backend's run statements without the guard's conditions, or a read of worf's tables
+    // or of the catalogs' rows the guard reads, before the backend lets them go: a server built with assertions checks
+    // all of a session's memory after every statement, which costs each statement for every kilobyte kept.
+    private const long IdleTransactions = 16;
+
+    // Counts the transactions statements start in, as one starts outside any other, and lets go of what the backend
+    // keeps for statements that haven't needed it for a while: the conditions built for tables' rows, and PostgreSQL's
+    // cache entries of the relations read. No statement runs one of the conditions then.
+    private static unsafe void CountTransaction()
+    {
+        uint transaction = Lxid();
+        if (transaction == s_transactionSeen || s_starting.Count > 0 || s_scopes.Count > 0 || Within())
+        {
+            return;
+        }
+
+        s_transactionSeen = transaction;
+        s_transactionsSeen++;
+        Worf.CountTransaction(IdleTransactions);
+        if (s_conditions.Count == 0 || s_transactionsSeen - s_conditionsUsedAt < IdleTransactions)
+        {
+            return;
+        }
+
+        foreach (WorfGuardConditions conditions in s_conditions.Values)
+        {
+            if (s_retiringConditions)
+            {
+                s_retiredConditions.Add(conditions.Context);
+            }
+            else
+            {
+                NativeMethods.MemoryContextDelete((MemoryContextData*)conditions.Context);
+            }
+        }
+
+        s_conditions.Clear();
+    }
 
     // The sequences this backend waits for a switch of, which it counts until it stops waiting, or exits, as at a FATAL
     // error, which skips the code after the wait.
@@ -247,7 +327,7 @@ internal static partial class SequenceRangeGuard
     private static bool s_exitHooked;
     private static int s_backends;
 
-    private const int MaxDrawers = 1024;
+    private const int MaxDrawers = WorfDrawPools.Entries;
 
     // The keys the gates of each running COPY FROM are taken under, innermost last, which no query descriptor's address
     // can be.
@@ -265,12 +345,18 @@ internal static partial class SequenceRangeGuard
     internal static PgShared<WorfFastDraws> FastDraws { get; } = new("worf_sequence_range_fast_draws");
 
     /// <summary>
+    /// Gets the shared pools of draws for the statements that find none counted for them.
+    /// </summary>
+    internal static PgShared<WorfDrawPools> DrawPools { get; } = new("worf_sequence_range_draw_pools");
+
+    /// <summary>
     /// Sets up the shared memory.
     /// </summary>
     internal static void ShmemInit()
     {
         PgSharedMemory.Initialize(Drawers, MaxDrawers, static () => default, static _ => default);
         PgSharedMemory.Initialize(FastDraws);
+        PgSharedMemory.Initialize(DrawPools);
     }
 
     // The blocks this node holds under its current identity, by sequence, as of the versions of the shared and this
@@ -990,6 +1076,8 @@ internal static partial class SequenceRangeGuard
     /// <param name="written">The tables it writes to.</param>
     internal static unsafe void StartStatement(QueryDesc* queryDesc, List<uint> written)
     {
+        CatchUpTransaction();
+        CountTransaction();
         // A statement one of whose calls of nextval names no sequence has its rows count the sequences the transaction
         // draws from down as they're seen to draw from them. The sequences its calls name are checked as its rows start.
         if (s_drawingUngated.Count > 0 && queryDesc->plannedstmt is not null)
@@ -1054,7 +1142,8 @@ internal static partial class SequenceRangeGuard
     /// hold, as the sequence a call names, only that it makes no call is kept, and only when neither its text nor a
     /// function of a user's that it calls, which the planner may inline as the values have it, may call nextval: its
     /// calls come from its text, its views and the functions it calls, which its values change none of. The calls of
-    /// an INSERT of the rows it is given are kept too, on the same terms: they are its columns' defaults'.
+    /// an INSERT of the rows it is given are kept too, on the same terms: they are its columns' defaults'. Those of an
+    /// INSERT whose values are plain are read from its plan's nodes, which takes less than finding its text.
     /// </summary>
     private static unsafe (HashSet<uint> Called, int Calls, bool Unnamed) StatementDraws(QueryDesc* queryDesc)
         => PlanDraws((nint)queryDesc->plannedstmt, (nint)queryDesc->sourceText, queryDesc->@params is not null && queryDesc->@params->numParams > 0);
@@ -1064,9 +1153,14 @@ internal static partial class SequenceRangeGuard
     private static unsafe (HashSet<uint> Called, int Calls, bool Unnamed) PlanDraws(nint statement, nint source, bool parameters)
     {
         PlannedStmt* planned = (PlannedStmt*)statement;
+        if (PlainInsertDraws(planned) is { } given)
+        {
+            return given;
+        }
+
         if (source == 0)
         {
-            return Draws(PlanText((Node*)planned));
+            return PlanDrawsAside(planned);
         }
 
         WatchTables();
@@ -1077,20 +1171,297 @@ internal static partial class SequenceRangeGuard
             return draws;
         }
 
-        draws = Draws(PlanText((Node*)planned));
+        draws = PlanDrawsAside(planned);
         WorfLog.Debug1("read a statement's plan for its calls of nextval");
         if (!parameters || (!text.Contains("nextval", StringComparison.OrdinalIgnoreCase) && !CallsUserFunctions(planned) &&
             (draws is { Calls: 0, Unnamed: false } || InsertsRowsAsGiven(planned))))
         {
-            if (s_drawsByText.Count >= 1000)
-            {
-                s_drawsByText.Clear();
-            }
-
-            s_drawsByText[key] = draws;
+            s_drawsByText.Keep(key, draws);
         }
 
         return draws;
+    }
+
+    // Reads the calls of nextval a plan makes from its text, but for the rows of its long VALUES lists that hold only
+    // constants, parameters and calls that name their sequence, as values or coerced to domains whose CHECKs draw
+    // nothing, which are read where they are: their text, which says no more, takes longer to write and read than the
+    // statement to run. One row of each list's domains stays in the text, which reads their CHECKs.
+    private static unsafe (HashSet<uint> Called, int Calls, bool Unnamed) PlanDrawsAside(PlannedStmt* planned)
+    {
+        HashSet<uint> plain = [];
+        int plainCalls = 0;
+        List<(nint Plan, nint Rows, nint Others)> lists = [];
+        string text;
+        try
+        {
+            List<nint> scans = [];
+            HashSet<nint> seen = [];
+            ValuesPlans(planned->planTree, scans, seen);
+            for (int i = 0; planned->subplans is not null && i < planned->subplans->length; i++)
+            {
+                ValuesPlans((Plan*)planned->subplans->elements[i].ptr_value, scans, seen);
+            }
+
+            foreach (nint scan in scans)
+            {
+                ValuesScan* values = (ValuesScan*)scan;
+                List* rows = values->values_lists;
+                if (rows is null || rows->length < 64)
+                {
+                    continue;
+                }
+
+                List* others = null;
+                HashSet<string> shown = [];
+                for (int i = 0; i < rows->length; i++)
+                {
+                    List* row = (List*)rows->elements[i].ptr_value;
+                    StringBuilder domains = new();
+                    if (PlainCoercedRow(row, null, domains) is int made && (domains.Length == 0 || !shown.Add(domains.ToString())))
+                    {
+                        plainCalls += made;
+                        _ = PlainCoercedRow(row, plain, null);
+                    }
+                    else
+                    {
+                        others = NativeMethods.lappend(others, row);
+                    }
+                }
+
+                lists.Add((scan, (nint)rows, (nint)others));
+                values->values_lists = others;
+            }
+
+            text = PlanText((Node*)planned);
+        }
+        finally
+        {
+            foreach ((nint scan, nint rows, _) in lists)
+            {
+                ((ValuesScan*)scan)->values_lists = (List*)rows;
+            }
+        }
+
+        foreach ((_, _, nint others) in lists)
+        {
+            NativeMethods.list_free((List*)others);
+        }
+
+        (HashSet<uint> called, int calls, bool unnamed) = Draws(text);
+        called.UnionWith(plain);
+        return (called, calls + plainCalls, unnamed);
+    }
+
+    // Whether a domain's CHECKs call only PostgreSQL's own functions, none that draws or checks a value against a type
+    // given as a value, and coerce to no other domain, so that what they start draws nothing.
+    private static bool InertDomain(uint domain)
+    {
+        if (!s_inertDomains.TryGetValue(domain, out bool inert))
+        {
+            WatchTables();
+            string checks = DomainChecks(domain, []);
+            inert = !checks.Contains("{COERCETODOMAIN ", StringComparison.Ordinal) && CalledFunction().Matches(checks)
+                .Select(call => long.Parse(call.Groups[1].ValueSpan, CultureInfo.InvariantCulture))
+                .All(function => function is < 16384 and not NextvalOid && !s_inputCheckers.Contains(function));
+            s_inertDomains[domain] = inert;
+        }
+
+        return inert;
+    }
+
+    // Reads the calls of nextval of an INSERT that writes the rows it is given, with nothing else to run, whose values,
+    // the columns' defaults among them, are plain: what the plan's text would say, without writing it out, which takes
+    // longer than such an INSERT runs, for each statement whose text differs, as one with its values written in does.
+    // Null for any other plan.
+    private static unsafe (HashSet<uint> Called, int Calls, bool Unnamed)? PlainInsertDraws(PlannedStmt* planned)
+    {
+        if (!InsertsRowsAsGiven(planned))
+        {
+            return null;
+        }
+
+        ModifyTable* modify = (ModifyTable*)planned->planTree;
+        Plan* rows = planned->planTree->lefttree;
+        if (modify->operation != CmdType.CMD_INSERT || modify->onConflictAction != OnConflictAction.ONCONFLICT_NONE || modify->returningLists is not null ||
+            modify->withCheckOptionLists is not null || modify->plan.qual is not null || modify->plan.initPlan is not null || modify->plan.targetlist is not null ||
+            rows->qual is not null || (rows->type == NodeTag.T_Result && ((Result*)rows)->resconstantqual is not null))
+        {
+            return null;
+        }
+
+        HashSet<uint> called = [];
+        int calls = 0;
+        for (int i = 0; rows->targetlist is not null && i < rows->targetlist->length; i++)
+        {
+            if (!PlainValue((Node*)((TargetEntry*)rows->targetlist->elements[i].ptr_value)->expr, called, ref calls, 0))
+            {
+                return null;
+            }
+        }
+
+        List* lists = rows->type == NodeTag.T_ValuesScan ? ((ValuesScan*)rows)->values_lists : null;
+        for (int i = 0; lists is not null && i < lists->length; i++)
+        {
+            List* row = (List*)lists->elements[i].ptr_value;
+            for (int j = 0; row is not null && j < row->length; j++)
+            {
+                if (!PlainValue((Node*)row->elements[j].ptr_value, called, ref calls, 0))
+                {
+                    return null;
+                }
+            }
+        }
+
+        return (called, calls, false);
+    }
+
+    // Whether a value an INSERT writes is plain: a constant, a parameter, a column of the rows under it, a value an
+    // identity column draws, which the guard sees as it starts, or a function such as CURRENT_TIMESTAMP gives, or a
+    // call of nextval that names its sequence, or a call of one of PostgreSQL's own functions or operators, none
+    // that checks a value against a type given as a value, of plain values, any coerced to a domain whose CHECKs draw
+    // nothing. Its calls of nextval are counted.
+    private static unsafe bool PlainValue(Node* value, HashSet<uint> called, ref int calls, int depth)
+    {
+        if (value is null || depth > 32)
+        {
+            return value is null;
+        }
+
+        List* args;
+        switch (value->type)
+        {
+            case NodeTag.T_Const or NodeTag.T_Param or NodeTag.T_Var or NodeTag.T_NextValueExpr or NodeTag.T_SQLValueFunction:
+                return true;
+            case NodeTag.T_RelabelType:
+                return PlainValue((Node*)((RelabelType*)value)->arg, called, ref calls, depth + 1);
+            case NodeTag.T_CoerceToDomain:
+                return InertDomain(((CoerceToDomain*)value)->resulttype) && PlainValue((Node*)((CoerceToDomain*)value)->arg, called, ref calls, depth + 1);
+            case NodeTag.T_NullTest:
+                return PlainValue((Node*)((NullTest*)value)->arg, called, ref calls, depth + 1);
+            case NodeTag.T_FuncExpr when ((FuncExpr*)value)->funcid == NextvalOid:
+                if (NamedByCall(value) is not (uint named and not 0) || !NamesRegclass(value))
+                {
+                    return false;
+                }
+
+                _ = called.Add(named);
+                calls++;
+                return true;
+            case NodeTag.T_FuncExpr when PlainFunction(((FuncExpr*)value)->funcid):
+                args = ((FuncExpr*)value)->args;
+                break;
+            case NodeTag.T_OpExpr when PlainFunction(((OpExpr*)value)->opfuncid):
+                args = ((OpExpr*)value)->args;
+                break;
+            case NodeTag.T_BoolExpr:
+                args = ((BoolExpr*)value)->args;
+                break;
+            case NodeTag.T_CoalesceExpr:
+                args = ((CoalesceExpr*)value)->args;
+                break;
+            default:
+                return false;
+        }
+
+        for (int i = 0; args is not null && i < args->length; i++)
+        {
+            if (!PlainValue((Node*)args->elements[i].ptr_value, called, ref calls, depth + 1))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // Whether a function is one of PostgreSQL's own that neither draws nor checks a value against a type given as a
+    // value.
+    private static bool PlainFunction(uint function) => function is < 16384 and not NextvalOid && !s_inputCheckers.Contains(function);
+
+    // Finds the VALUES scans of a plan and the plans under it.
+    private static unsafe void ValuesPlans(Plan* plan, List<nint> scans, HashSet<nint> seen)
+    {
+        if (plan is null || !seen.Add((nint)plan))
+        {
+            return;
+        }
+
+        ValuesPlans(plan->lefttree, scans, seen);
+        ValuesPlans(plan->righttree, scans, seen);
+        List* under = plan->type switch
+        {
+            NodeTag.T_Append => ((Append*)plan)->appendplans,
+            NodeTag.T_MergeAppend => ((MergeAppend*)plan)->mergeplans,
+            _ => null,
+        };
+        for (int i = 0; under is not null && i < under->length; i++)
+        {
+            ValuesPlans((Plan*)under->elements[i].ptr_value, scans, seen);
+        }
+
+        if (plan->type == NodeTag.T_SubqueryScan)
+        {
+            ValuesPlans(((SubqueryScan*)plan)->subplan, scans, seen);
+        }
+        else if (plan->type == NodeTag.T_ValuesScan)
+        {
+            scans.Add((nint)plan);
+        }
+    }
+
+    // Reads a VALUES list's row as PlainRow does, whose values may be coerced to domains too whose CHECKs call only
+    // PostgreSQL's own functions, none that draws or checks a value against a type given as a value, and coerce to no
+    // other domain, naming those domains in order for a caller that wants them, or null for a row that holds anything
+    // else.
+    private static unsafe int? PlainCoercedRow(List* row, HashSet<uint>? called, StringBuilder? domains)
+    {
+        if (row is null || row->type != NodeTag.T_List)
+        {
+            return null;
+        }
+
+        int calls = 0;
+        for (int i = 0; i < row->length; i++)
+        {
+            Node* value = (Node*)row->elements[i].ptr_value;
+            while (value is not null && value->type is NodeTag.T_RelabelType or NodeTag.T_CoerceToDomain)
+            {
+                if (value->type == NodeTag.T_RelabelType)
+                {
+                    value = (Node*)((RelabelType*)value)->arg;
+                    continue;
+                }
+
+                uint domain = ((CoerceToDomain*)value)->resulttype;
+                if (!InertDomain(domain))
+                {
+                    return null;
+                }
+
+                _ = domains?.Append(domain).Append(' ');
+                value = (Node*)((CoerceToDomain*)value)->arg;
+            }
+
+            if (value is null)
+            {
+                return null;
+            }
+
+            switch (value->type)
+            {
+                case NodeTag.T_Const:
+                case NodeTag.T_Param:
+                    break;
+                case NodeTag.T_FuncExpr when ((FuncExpr*)value)->funcid == NextvalOid && NamedByCall(value) is uint named and not 0 && NamesRegclass(value):
+                    _ = called?.Add(named);
+                    calls++;
+                    break;
+                default:
+                    return null;
+            }
+        }
+
+        return calls;
     }
 
     // Whether a plan is an INSERT's that writes the rows one node with nothing under it gives, as a VALUES list's: its
@@ -1559,7 +1930,7 @@ internal static partial class SequenceRangeGuard
 
         if (sites.Count > 0)
         {
-            RegisterEnd();
+            NoteLocalState();
             HookExit();
             s_planSites[(nint)query] = sites;
         }
@@ -1711,6 +2082,8 @@ internal static partial class SequenceRangeGuard
             WaitForGrantor(seqoid);
         }
 
+        // The statement counts among the sequence's drawers once a row checks the sequence, as one whose plan names it
+        // does: one that draws once from the sequence's pool checks nothing.
         List<uint> drawn = [seqoid];
         if (Within() && s_drewWithin.Contains(seqoid))
         {
@@ -1718,7 +2091,7 @@ internal static partial class SequenceRangeGuard
         }
         else
         {
-            CountUngated(drawn);
+            DeferCount(drawn);
         }
 
         NoteDrawsWithin(drawn);
@@ -2504,6 +2877,7 @@ internal static partial class SequenceRangeGuard
         notes->d.casetest.value = (ulong*)s_noting.Value;
         notes->d.casetest.isnull = (bool*)s_noting.Null;
         works->steps_len++;
+        s_conditionsUsedAt = s_transactionsSeen;
         return conditions.Noting;
     }
 
@@ -2519,8 +2893,7 @@ internal static partial class SequenceRangeGuard
             if (!s_retiringConditions)
             {
                 s_retiringConditions = true;
-                _ = PgTransaction.RegisterCallback(PgTransactionEvent.Commit, FreeRetiredConditions);
-                _ = PgTransaction.RegisterCallback(PgTransactionEvent.Abort, FreeRetiredConditions);
+                RegisterEnd();
             }
 
             _ = s_conditions.Remove(relid);
@@ -2550,6 +2923,7 @@ internal static partial class SequenceRangeGuard
             }
         }
 
+        s_conditionsUsedAt = s_transactionsSeen;
         return update ? conditions.Update : conditions.Insert;
     }
 
@@ -3057,6 +3431,7 @@ internal static partial class SequenceRangeGuard
     /// statement that holds the sequence's gate counts at least the values its rows draw.</param>
     private static void WaitWhileShort(uint seqoid, long draws = 1)
     {
+        CountDeferred();
         s_shortAt = default;
         // A row of a statement that holds the gate may draw more, before the row is checked.
         draws = Math.Max(draws, s_gates.ContainsKey(seqoid) ? s_gatedRowDraws.GetValueOrDefault(seqoid, 1) : 1);
@@ -3215,15 +3590,12 @@ internal static partial class SequenceRangeGuard
         if (!explained)
         {
             PlannedStmt* planned = (PlannedStmt*)statement;
-            int location = planned->stmt_location;
-            int length = planned->stmt_len;
 
             // What the statement's start read of its plan's calls a moment ago serves its calls that start too.
             (HashSet<uint> Called, int Calls, bool Unnamed)? read = s_readDraws.Statement == statement ? s_readDraws.Draws : null;
             s_readDraws = default;
             s_starting.Add(new(read is { } known ? () => known : () => PlanDraws(statement, source, parameters), (nint)NativeGlobals.error_context_stack, false,
-                source == 0 || parameters ? null : () => StatementText(source, location, length), planned: true,
-                compiles: (planned->jitFlags & JitExpressions) != 0));
+                planned: true, compiles: (planned->jitFlags & JitExpressions) != 0));
             return;
         }
 
@@ -3364,6 +3736,14 @@ internal static partial class SequenceRangeGuard
             }
         }
 
+        for (int i = 0; i < s_uncountedDrawers.Count; i++)
+        {
+            if (s_uncountedDrawers[i] is { Statement: 0 } uncounted && uncounted.Depth == s_starting.Count)
+            {
+                s_uncountedDrawers[i] = uncounted with { Statement = queryDesc };
+            }
+        }
+
         StartedExpressions();
     }
 
@@ -3372,6 +3752,7 @@ internal static partial class SequenceRangeGuard
     // first.
     private static void EndDrawing(nint queryDesc)
     {
+        _ = s_uncountedDrawers.RemoveAll(uncounted => uncounted.Statement == queryDesc);
         for (int i = s_ungatedDrawers.Count - 1; i >= 0; i--)
         {
             if (s_ungatedDrawers[i].Statement == queryDesc)
@@ -3419,6 +3800,52 @@ internal static partial class SequenceRangeGuard
             CountDrawer(seqoid, 1);
             s_ungatedDrawers.Add((s_starting.Count, 0, subxact, seqoid));
         }
+    }
+
+    // The statements whose plans name sequences they draw from without their gates, which count among the sequences'
+    // drawers once a row checks one, by their depth, their plan once it started, the subtransaction they started in,
+    // and the sequence.
+    private static readonly List<(int Depth, nint Statement, uint Subxact, uint Seqoid)> s_uncountedDrawers = [];
+
+    // Notes a statement whose plan is starting as one to count among the drawers of sequences it names, once a row of
+    // its checks one.
+    private static void DeferCount(List<uint> sequences)
+    {
+        if (sequences.Count == 0)
+        {
+            return;
+        }
+
+        NoteLocalState();
+        uint subxact;
+        unsafe
+        {
+            subxact = NativeMethods.GetCurrentSubTransactionId();
+        }
+
+        foreach (uint seqoid in sequences)
+        {
+            s_uncountedDrawers.Add((s_starting.Count, 0, subxact, seqoid));
+        }
+    }
+
+    // Counts the statements noted to count among drawers, as a row is about to check a sequence: one counted checks
+    // with the others knowing it may draw a value before it checks again.
+    private static void CountDeferred()
+    {
+        if (s_uncountedDrawers.Count == 0)
+        {
+            return;
+        }
+
+        RegisterEnd();
+        foreach ((int depth, nint statement, uint subxact, uint seqoid) in s_uncountedDrawers)
+        {
+            CountDrawer(seqoid, 1);
+            s_ungatedDrawers.Add((depth, statement, subxact, seqoid));
+        }
+
+        s_uncountedDrawers.Clear();
     }
 
     // Counts this backend among those drawing from the sequences a PL/pgSQL function's own expression draws from, as a
@@ -3945,7 +4372,7 @@ internal static partial class SequenceRangeGuard
             return false;
         }
 
-        RegisterEnd();
+        NoteLocalState();
         HookExit();
         s_snowflake = Worf.CatalogOid("snowflake_node");
         if (!s_planSites.TryGetValue((nint)query, out List<(int Site, nint Call, nint Information)>? sites))
@@ -4496,7 +4923,7 @@ internal static partial class SequenceRangeGuard
 
     // Whether each kind of step seen so far, as an expression's state marks it, jumps to another step, by what none
     // of them does that the guard brackets a draw among.
-    private static readonly Dictionary<long, bool> s_stepsInLine = [];
+    private static readonly Dictionary<long, (bool InLine, bool Jumps)> s_stepsInLine = [];
 
     // The draws a bracket's step takes ahead at once.
     private const int BracketBatch = 64;
@@ -4542,44 +4969,139 @@ internal static partial class SequenceRangeGuard
         return s_interpreter != 0;
     }
 
-    // Whether none of an expression's steps jumps to another, so that steps put among them leave every step going
-    // on to the one after it, as before.
-    private static unsafe bool StepsInLine(ExprState* state)
+    // Whether the guard can put steps among an expression's: each of its steps is of a kind that goes on to the step
+    // after it, as the guard knows, or that jumps to a step whose place the guard moves with the steps it puts in.
+    private static unsafe bool StepsInLine(ExprState* state, out bool jumps)
     {
+        jumps = false;
         for (int i = 0; i < state->steps_len; i++)
         {
             long code = state->steps[i].opcode;
-            if (!s_stepsInLine.TryGetValue(code, out bool inLine))
+            if (!s_stepsInLine.TryGetValue(code, out (bool InLine, bool Jumps) known))
             {
-                inLine = StepKind(state, &state->steps[i]) is
-#if ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17
-                    ExprEvalOp.EEOP_DONE or
-#else
-                    ExprEvalOp.EEOP_DONE_RETURN or ExprEvalOp.EEOP_DONE_NO_RETURN or ExprEvalOp.EEOP_OLD_FETCHSOME or ExprEvalOp.EEOP_NEW_FETCHSOME or
-                    ExprEvalOp.EEOP_OLD_VAR or ExprEvalOp.EEOP_NEW_VAR or ExprEvalOp.EEOP_ASSIGN_OLD_VAR or ExprEvalOp.EEOP_ASSIGN_NEW_VAR or
-                    ExprEvalOp.EEOP_FUNCEXPR_STRICT_1 or ExprEvalOp.EEOP_FUNCEXPR_STRICT_2 or
-#endif
-                    ExprEvalOp.EEOP_INNER_FETCHSOME or ExprEvalOp.EEOP_OUTER_FETCHSOME or ExprEvalOp.EEOP_SCAN_FETCHSOME or
-                    ExprEvalOp.EEOP_INNER_VAR or ExprEvalOp.EEOP_OUTER_VAR or ExprEvalOp.EEOP_SCAN_VAR or
-                    ExprEvalOp.EEOP_ASSIGN_INNER_VAR or ExprEvalOp.EEOP_ASSIGN_OUTER_VAR or ExprEvalOp.EEOP_ASSIGN_SCAN_VAR or
-                    ExprEvalOp.EEOP_ASSIGN_TMP or ExprEvalOp.EEOP_ASSIGN_TMP_MAKE_RO or ExprEvalOp.EEOP_CONST or
-                    ExprEvalOp.EEOP_FUNCEXPR or ExprEvalOp.EEOP_FUNCEXPR_STRICT or ExprEvalOp.EEOP_FUNCEXPR_FUSAGE or ExprEvalOp.EEOP_FUNCEXPR_STRICT_FUSAGE or
-                    ExprEvalOp.EEOP_PARAM_EXEC or ExprEvalOp.EEOP_PARAM_EXTERN or ExprEvalOp.EEOP_PARAM_CALLBACK or ExprEvalOp.EEOP_NEXTVALUEEXPR;
+                ExprEvalOp kind = StepKind(state, &state->steps[i]);
+                known = (GoesOn(kind) || Jumps(kind), Jumps(kind));
                 if (s_stepsInLine.Count >= 512)
                 {
                     s_stepsInLine.Clear();
                 }
 
-                s_stepsInLine[code] = inLine;
+                s_stepsInLine[code] = known;
             }
 
-            if (!inLine)
+            if (!known.InLine)
             {
                 return false;
             }
+
+            jumps |= known.Jumps;
         }
 
         return true;
+    }
+
+    // Whether a kind of step always goes on to the step after it, and holds no place of another step: those that
+    // fetch, read and assign columns, constants and parameters, call functions, test for nulls and truth, compare,
+    // and step an aggregate's transition.
+    private static bool GoesOn(ExprEvalOp kind)
+        => kind is
+#if ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17
+            ExprEvalOp.EEOP_DONE or
+#else
+            ExprEvalOp.EEOP_DONE_RETURN or ExprEvalOp.EEOP_DONE_NO_RETURN or ExprEvalOp.EEOP_OLD_FETCHSOME or ExprEvalOp.EEOP_NEW_FETCHSOME or
+            ExprEvalOp.EEOP_OLD_VAR or ExprEvalOp.EEOP_NEW_VAR or ExprEvalOp.EEOP_ASSIGN_OLD_VAR or ExprEvalOp.EEOP_ASSIGN_NEW_VAR or
+            ExprEvalOp.EEOP_FUNCEXPR_STRICT_1 or ExprEvalOp.EEOP_FUNCEXPR_STRICT_2 or
+#endif
+            ExprEvalOp.EEOP_INNER_FETCHSOME or ExprEvalOp.EEOP_OUTER_FETCHSOME or ExprEvalOp.EEOP_SCAN_FETCHSOME or
+            ExprEvalOp.EEOP_INNER_VAR or ExprEvalOp.EEOP_OUTER_VAR or ExprEvalOp.EEOP_SCAN_VAR or
+            ExprEvalOp.EEOP_ASSIGN_INNER_VAR or ExprEvalOp.EEOP_ASSIGN_OUTER_VAR or ExprEvalOp.EEOP_ASSIGN_SCAN_VAR or
+            ExprEvalOp.EEOP_ASSIGN_TMP or ExprEvalOp.EEOP_ASSIGN_TMP_MAKE_RO or ExprEvalOp.EEOP_CONST or
+            ExprEvalOp.EEOP_FUNCEXPR or ExprEvalOp.EEOP_FUNCEXPR_STRICT or ExprEvalOp.EEOP_FUNCEXPR_FUSAGE or ExprEvalOp.EEOP_FUNCEXPR_STRICT_FUSAGE or
+            ExprEvalOp.EEOP_PARAM_EXEC or ExprEvalOp.EEOP_PARAM_EXTERN or ExprEvalOp.EEOP_PARAM_CALLBACK or ExprEvalOp.EEOP_NEXTVALUEEXPR or
+            ExprEvalOp.EEOP_NULLTEST_ISNULL or ExprEvalOp.EEOP_NULLTEST_ISNOTNULL or ExprEvalOp.EEOP_BOOLTEST_IS_TRUE or
+            ExprEvalOp.EEOP_BOOLTEST_IS_NOT_TRUE or ExprEvalOp.EEOP_BOOLTEST_IS_FALSE or ExprEvalOp.EEOP_BOOLTEST_IS_NOT_FALSE or
+            ExprEvalOp.EEOP_BOOL_NOT_STEP or ExprEvalOp.EEOP_DISTINCT or ExprEvalOp.EEOP_NOT_DISTINCT or ExprEvalOp.EEOP_NULLIF or
+            ExprEvalOp.EEOP_AGGREF or ExprEvalOp.EEOP_WINDOW_FUNC or
+            ExprEvalOp.EEOP_AGG_PLAIN_TRANS_INIT_STRICT_BYVAL or ExprEvalOp.EEOP_AGG_PLAIN_TRANS_STRICT_BYVAL or ExprEvalOp.EEOP_AGG_PLAIN_TRANS_BYVAL or
+            ExprEvalOp.EEOP_AGG_PLAIN_TRANS_INIT_STRICT_BYREF or ExprEvalOp.EEOP_AGG_PLAIN_TRANS_STRICT_BYREF or ExprEvalOp.EEOP_AGG_PLAIN_TRANS_BYREF or
+            ExprEvalOp.EEOP_AGG_ORDERED_TRANS_DATUM or ExprEvalOp.EEOP_AGG_ORDERED_TRANS_TUPLE;
+
+    // Whether a kind of step jumps to another, whose place the guard can move: those of jumps, of AND, OR and a
+    // qualification's tests, of row comparisons and subscripts, and of an aggregate's checks of its inputs.
+    private static bool Jumps(ExprEvalOp kind)
+        => kind is ExprEvalOp.EEOP_JUMP or ExprEvalOp.EEOP_JUMP_IF_NULL or ExprEvalOp.EEOP_JUMP_IF_NOT_NULL or ExprEvalOp.EEOP_JUMP_IF_NOT_TRUE or
+            ExprEvalOp.EEOP_BOOL_AND_STEP_FIRST or ExprEvalOp.EEOP_BOOL_AND_STEP or ExprEvalOp.EEOP_BOOL_AND_STEP_LAST or
+            ExprEvalOp.EEOP_BOOL_OR_STEP_FIRST or ExprEvalOp.EEOP_BOOL_OR_STEP or ExprEvalOp.EEOP_BOOL_OR_STEP_LAST or
+            ExprEvalOp.EEOP_QUAL or ExprEvalOp.EEOP_ROWCOMPARE_STEP or ExprEvalOp.EEOP_SBSREF_SUBSCRIPTS or
+            ExprEvalOp.EEOP_AGG_STRICT_DESERIALIZE or ExprEvalOp.EEOP_AGG_DESERIALIZE or ExprEvalOp.EEOP_AGG_STRICT_INPUT_CHECK_ARGS or
+            ExprEvalOp.EEOP_AGG_STRICT_INPUT_CHECK_NULLS or ExprEvalOp.EEOP_AGG_PLAIN_PERGROUP_NULLCHECK
+#if !ANKUS_PG15
+            or ExprEvalOp.EEOP_AGG_PRESORTED_DISTINCT_SINGLE or ExprEvalOp.EEOP_AGG_PRESORTED_DISTINCT_MULTI
+#endif
+#if !(ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17)
+            or ExprEvalOp.EEOP_AGG_STRICT_INPUT_CHECK_ARGS_1 or ExprEvalOp.EEOP_RETURNINGEXPR or
+            ExprEvalOp.EEOP_HASHDATUM_FIRST or ExprEvalOp.EEOP_HASHDATUM_FIRST_STRICT or ExprEvalOp.EEOP_HASHDATUM_NEXT32 or ExprEvalOp.EEOP_HASHDATUM_NEXT32_STRICT
+#endif
+            ;
+
+    // Moves the places an expression's jumps go to past the steps put in at a place, as the steps after it moved.
+    private static unsafe void MoveJumps(ExprState* state, int at, int count)
+    {
+        for (int i = 0; i < state->steps_len; i++)
+        {
+            ExprEvalStep* step = &state->steps[i];
+            switch (StepKind(state, step))
+            {
+                case ExprEvalOp.EEOP_JUMP or ExprEvalOp.EEOP_JUMP_IF_NULL or ExprEvalOp.EEOP_JUMP_IF_NOT_NULL or ExprEvalOp.EEOP_JUMP_IF_NOT_TRUE:
+                    Move(ref step->d.jump.jumpdone);
+                    break;
+                case ExprEvalOp.EEOP_BOOL_AND_STEP_FIRST or ExprEvalOp.EEOP_BOOL_AND_STEP or ExprEvalOp.EEOP_BOOL_AND_STEP_LAST or
+                    ExprEvalOp.EEOP_BOOL_OR_STEP_FIRST or ExprEvalOp.EEOP_BOOL_OR_STEP or ExprEvalOp.EEOP_BOOL_OR_STEP_LAST:
+                    Move(ref step->d.boolexpr.jumpdone);
+                    break;
+                case ExprEvalOp.EEOP_QUAL:
+                    Move(ref step->d.qualexpr.jumpdone);
+                    break;
+                case ExprEvalOp.EEOP_ROWCOMPARE_STEP:
+                    Move(ref step->d.rowcompare_step.jumpnull);
+                    Move(ref step->d.rowcompare_step.jumpdone);
+                    break;
+                case ExprEvalOp.EEOP_SBSREF_SUBSCRIPTS:
+                    Move(ref step->d.sbsref_subscript.jumpdone);
+                    break;
+                case ExprEvalOp.EEOP_AGG_STRICT_DESERIALIZE or ExprEvalOp.EEOP_AGG_DESERIALIZE:
+                    Move(ref step->d.agg_deserialize.jumpnull);
+                    break;
+                case ExprEvalOp.EEOP_AGG_STRICT_INPUT_CHECK_ARGS or ExprEvalOp.EEOP_AGG_STRICT_INPUT_CHECK_NULLS
+#if !(ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17)
+                    or ExprEvalOp.EEOP_AGG_STRICT_INPUT_CHECK_ARGS_1
+#endif
+                    :
+                    Move(ref step->d.agg_strict_input_check.jumpnull);
+                    break;
+                case ExprEvalOp.EEOP_AGG_PLAIN_PERGROUP_NULLCHECK:
+                    Move(ref step->d.agg_plain_pergroup_nullcheck.jumpnull);
+                    break;
+#if !ANKUS_PG15
+                case ExprEvalOp.EEOP_AGG_PRESORTED_DISTINCT_SINGLE or ExprEvalOp.EEOP_AGG_PRESORTED_DISTINCT_MULTI:
+                    Move(ref step->d.agg_presorted_distinctcheck.jumpdistinct);
+                    break;
+#endif
+#if !(ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17)
+                case ExprEvalOp.EEOP_RETURNINGEXPR:
+                    Move(ref step->d.returningexpr.jumpdone);
+                    break;
+                case ExprEvalOp.EEOP_HASHDATUM_FIRST or ExprEvalOp.EEOP_HASHDATUM_FIRST_STRICT or ExprEvalOp.EEOP_HASHDATUM_NEXT32 or
+                    ExprEvalOp.EEOP_HASHDATUM_NEXT32_STRICT:
+                    Move(ref step->d.hashdatum.jumpdone);
+                    break;
+#endif
+                default:
+                    break;
+            }
+        }
+
+        void Move(ref int target) => target += target > at ? count : 0;
     }
 
     /// <summary>
@@ -4600,17 +5122,17 @@ internal static partial class SequenceRangeGuard
     {
         int index = (int)(step - state->steps);
         if (s_fastSlot is null || !ReadStepCodes() || (state->flags & InterpreterInitialized) == 0 || (nint)state->evalfunc_private != s_interpreter ||
-            index < 0 || index >= state->steps_len || state->steps_len + 2 > state->steps_alloc || !StepsInLine(state))
+            index < 0 || index >= state->steps_len || state->steps_len + 2 > state->steps_alloc || !StepsInLine(state, out bool jumps))
         {
             return 0;
         }
 
-        return PutBracket(state, index, seqoid, own, *step);
+        return PutBracket(state, index, seqoid, own, *step, jumps);
     }
 
     // Puts a bracket's two steps around the draw at a step of an expression, which has room for them, and leaves
     // the draw in the form that goes through the guard.
-    private static unsafe nint PutBracket(ExprState* state, int index, uint seqoid, ExprEvalStep own, ExprEvalStep guarded)
+    private static unsafe nint PutBracket(ExprState* state, int index, uint seqoid, ExprEvalStep own, ExprEvalStep guarded, bool jumps)
     {
         WorfDrawBracket* bracket = s_freeBrackets.Count > 0 ? (WorfDrawBracket*)s_freeBrackets.Pop() : (WorfDrawBracket*)NativeMemory.Alloc((nuint)sizeof(WorfDrawBracket));
         *bracket = default;
@@ -4635,6 +5157,11 @@ internal static partial class SequenceRangeGuard
         steps[index + 2].resvalue = (ulong*)s_fastSlot;
         steps[index + 2].resnull = &bracket->Unread;
         state->steps_len += 2;
+        if (jumps)
+        {
+            MoveJumps(state, index, 2);
+        }
+
         return (nint)bracket;
     }
 
@@ -4761,7 +5288,8 @@ internal static partial class SequenceRangeGuard
     {
         PlannedStmt* planned = query->plannedstmt;
         PlanState* rows = query->planstate is null ? null : query->planstate->lefttree;
-        if (query->operation != CmdType.CMD_INSERT || query->sourceText is null || planned is null || rows is null || rows->type != NodeTag.T_ResultState ||
+        // A plan is kept only for a statement within a command, as a loop's, which alone goes by one kept.
+        if (!Within() || query->operation != CmdType.CMD_INSERT || query->sourceText is null || planned is null || rows is null || rows->type != NodeTag.T_ResultState ||
             rows->lefttree is not null || rows->ps_ProjInfo is null || starting.Compiles || starting.Explained || planned->jitFlags != 0 ||
             !InsertsRowsAsGiven(planned) || CallsUserFunctions(planned) || s_drawsBracketed.Count == 0 || s_drawsBracketed.Count != s_drawsFound ||
             starting.Draws.Unnamed || starting.Draws.Calls != s_drawsBracketed.Count(draw => !draw.Identity) || starting.Looked != starting.Draws.Calls ||
@@ -4783,8 +5311,23 @@ internal static partial class SequenceRangeGuard
             Stamp = (s_tablesStamp, s_version, s_localVersion),
             SearchPath = SearchPath(),
             Draws = [.. s_drawsBracketed.OrderByDescending(draw => draw.Step).Select(draw => (draw.Step, draw.Seqoid, draw.Identity))],
+            Jumps = HasJumps(&rows->ps_ProjInfo->pi_state),
             Verifies = verifies,
         };
+    }
+
+    // Whether a step of an expression jumps to another.
+    private static unsafe bool HasJumps(ExprState* state)
+    {
+        for (int i = 0; i < state->steps_len; i++)
+        {
+            if (Jumps(StepKind(state, &state->steps[i])))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -4800,6 +5343,8 @@ internal static partial class SequenceRangeGuard
     /// <returns>Whether it goes by what the guard kept.</returns>
     internal static unsafe bool StartsSettled(QueryDesc* queryDesc, bool explained)
     {
+        CatchUpTransaction();
+        CountTransaction();
         PlannedStmt* planned = queryDesc->plannedstmt;
         if (s_settled.Count == 0 || planned is null || explained || !s_settled.TryGetValue((nint)planned, out WorfSettledInsert? kept))
         {
@@ -4889,7 +5434,7 @@ internal static partial class SequenceRangeGuard
                     guarded.d.func.fn_addr = new PGFunction((void*)s_guardedNextval);
                 }
 
-                nint bracket = PutBracket(works, step, seqoid, own, guarded);
+                nint bracket = PutBracket(works, step, seqoid, own, guarded, kept.Jumps);
                 made.Add(bracket);
                 ((WorfDrawBracket*)bracket)->Form = OwnForm;
                 works->steps[step + 1] = own;
@@ -5164,6 +5709,12 @@ internal static partial class SequenceRangeGuard
                 bracket->Budget--;
                 form = DirectForm(bracket);
             }
+
+            // A draw with none counted for it takes one from the sequence's pool, where it has one.
+            else if (bracket->Budget < 1 && TakeFromPool(bracket->Seqoid) && DrawsBracketed())
+            {
+                form = DirectForm(bracket);
+            }
         }
         catch (Exception failure) when (failure is NullReferenceException or InvalidOperationException or ArgumentException or
             IndexOutOfRangeException or KeyNotFoundException)
@@ -5293,12 +5844,15 @@ internal static partial class SequenceRangeGuard
     }
 
     // Finds PostgreSQL's function that wraps a call in the fmgr hook, once for the backend. PostgreSQL has a function
-    // that isn't built in go through it where the hook check asks for it, so the check asks for it for PL/pgSQL's call
-    // handler meanwhile. Calls of nextval go through it only where the fmgr hook is worf's own and counts them without
-    // a call into PostgreSQL, and where nextval has no settings or owner to run as, which PostgreSQL ignores for a
-    // built-in function and that function wouldn't.
+    // that isn't built in go through it where the hook check asks for it, so the check asks for it meanwhile for
+    // obj_description, a function of SQL, whose lookup loads no library and keeps nothing, or, where that isn't one,
+    // for PL/pgSQL's call handler, which loads PL/pgSQL into the backend. Calls of nextval go through it only where the
+    // fmgr hook is worf's own and counts them without a call into PostgreSQL, and where nextval has no settings or
+    // owner to run as, which PostgreSQL ignores for a built-in function and that function wouldn't.
     private static unsafe void ReadHookedCall()
     {
+        // obj_description(oid, name), which every supported version has.
+        const uint DescriptionOid = 1215;
         if (s_hookedCallRead)
         {
             return;
@@ -5306,9 +5860,14 @@ internal static partial class SequenceRangeGuard
 
         if (Executor.CountsDraws && FunctionRow(NextvalOid) is (_, _, false, false, _))
         {
-            List* name = NativeMethods.lappend(null, NativeMethods.makeString(Worf.PStrDup("pg_catalog")));
-            name = NativeMethods.lappend(name, NativeMethods.makeString(Worf.PStrDup("plpgsql_call_handler")));
-            uint handler = NativeMethods.LookupFuncName(name, 0, null, true);
+            uint handler = FunctionRow(DescriptionOid) is (SqlLanguage, _, false, false, _) ? DescriptionOid : 0;
+            if (handler == 0)
+            {
+                List* name = NativeMethods.lappend(null, NativeMethods.makeString(Worf.PStrDup("pg_catalog")));
+                name = NativeMethods.lappend(name, NativeMethods.makeString(Worf.PStrDup("plpgsql_call_handler")));
+                handler = NativeMethods.LookupFuncName(name, 0, null, true);
+            }
+
             FmgrInfo own = default;
             FmgrInfo hooked = default;
             if (handler != 0)
@@ -5351,6 +5910,272 @@ internal static partial class SequenceRangeGuard
         }
 
         return s_fastDraws;
+    }
+
+    // What shared memory holds of the sequences' pools, where this backend has it, found once.
+    private static unsafe long* s_pools;
+
+    // The place each sequence's entry has in the shared table of drawers, which its pool has too, as this backend
+    // last found it, and this backend's database, which the pools' keys hold.
+    private static readonly Dictionary<uint, int> s_poolPlaces = [];
+    private static uint s_poolDatabase;
+
+    // The most draws a sequence's pool holds at once, which a twentieth of the block bounds too: a statement takes its
+    // draws from it until its own count, which a check gives, covers them.
+    private const long PoolDraws = 4096;
+
+    private static unsafe long* Pools()
+    {
+        if (s_pools is null)
+        {
+            s_pools = (long*)DrawPools.Read(static (in shared) => (nint)Unsafe.AsPointer(ref Unsafe.AsRef(in shared)));
+        }
+
+        return s_pools;
+    }
+
+    // The key a sequence's pool holds: its database's OID, in the high half of the word, and its own.
+    private static long PoolKey(uint dboid, uint seqoid) => ((long)dboid << 32) | seqoid;
+
+    /// <summary>
+    /// Takes a draw from a sequence's shared pool, where this backend has found the pool and the pool was filled for
+    /// the blocks as this backend last read them. It runs where worf may call nothing of PostgreSQL's: it reads and
+    /// writes shared memory alone, and the draw it takes goes on only where the step that counts the draw under way
+    /// then finds no change to the blocks since this backend read them.
+    /// </summary>
+    private static unsafe bool TakeFromPool(uint seqoid)
+    {
+        if (s_pools is null || s_poolPlaces.Count == 0 || !s_poolPlaces.TryGetValue(seqoid, out int place))
+        {
+            return false;
+        }
+
+        long* pool = s_pools + (place * WorfDrawPools.EntryLongs);
+        long key = PoolKey(s_poolDatabase, seqoid);
+        if (Volatile.Read(ref pool[WorfDrawPools.Key]) != key || Volatile.Read(ref pool[WorfDrawPools.Epoch]) != s_changesRead)
+        {
+            return false;
+        }
+
+        long left = Volatile.Read(ref pool[WorfDrawPools.Draws]);
+        while (left > 0)
+        {
+            long seen = Interlocked.CompareExchange(ref pool[WorfDrawPools.Draws], left - 1, left);
+            if (seen == left)
+            {
+                // A pool that was emptied and filled again, for another sequence or for blocks read since, between
+                // the reads above and the draw taken gives nothing, and the draw taken is lost, which holds back a
+                // value more and none less.
+                return Volatile.Read(ref pool[WorfDrawPools.Key]) == key && Volatile.Read(ref pool[WorfDrawPools.Epoch]) == s_changesRead;
+            }
+
+            left = seen;
+        }
+
+        return false;
+    }
+
+    // Fills a sequence's shared pool, once a statement that draws once has checked the sequence and found the pool
+    // empty: with half the values the active block holds past its last twentieth, past those every count holds back
+    // and a value for each statement counted, which may draw one before it checks, up to a twentieth of the block and
+    // PoolDraws. The pool's promise counts the values before its draws are there to take, and the values left are read
+    // again then, as Share reads them, so that what other statements counted meanwhile is none of the pool's. One
+    // backend fills a pool at a time, and none fills one of a block a load reserved, or of a sequence whose grantor
+    // hasn't answered since the server started, or after a change to the blocks this backend hasn't read.
+    private static unsafe void FillPool(uint seqoid)
+    {
+        long changes = s_changesRead;
+        long* fast = Shared();
+        if (Pools() is null || s_version < 0 || Volatile.Read(ref fast[WorfFastDraws.Changes]) != changes || seqoid == s_snowflake ||
+            (s_grantors.ContainsKey(seqoid) && !s_confirmedSequences.Contains(seqoid)))
+        {
+            return;
+        }
+
+        (long room, long? position) = PoolRoom(seqoid, 0);
+        long stamp = Stopwatch.GetTimestamp();
+        int place = SetPool(seqoid, -1, room, changes, stamp, give: false);
+        if (place < 0)
+        {
+            return;
+        }
+
+        if (room > 0)
+        {
+            (long again, position) = PoolRoom(seqoid, room);
+            room = Math.Min(room, again);
+        }
+
+        bool give = Volatile.Read(ref fast[WorfFastDraws.Changes]) == changes && Volatile.Read(ref fast[WorfFastDraws.Pending]) == 0;
+        _ = SetPool(seqoid, place, give ? room : 0, changes, stamp, give);
+        if (give && room > 0)
+        {
+            WakeAhead(seqoid, position, room);
+        }
+    }
+
+    // Fills a sequence's pool where it has none left for the blocks as this backend read them.
+    private static unsafe void FillPoolIfEmpty(uint seqoid)
+    {
+        if (Pools() is null)
+        {
+            return;
+        }
+
+        if (s_poolPlaces.TryGetValue(seqoid, out int place))
+        {
+            long* pool = s_pools + (place * WorfDrawPools.EntryLongs);
+            if (Volatile.Read(ref pool[WorfDrawPools.Key]) == PoolKey(DatabaseId(), seqoid) && Volatile.Read(ref pool[WorfDrawPools.Epoch]) == s_changesRead &&
+                Volatile.Read(ref pool[WorfDrawPools.Draws]) > 0)
+            {
+                return;
+            }
+        }
+
+        FillPool(seqoid);
+    }
+
+    // The draws a sequence's pool may hold, with the position read: half the values the active block holds past its
+    // last twentieth and past those the counts hold back, but for those of the pool's own promise given, and a value
+    // for each statement counted, up to a twentieth of the block and PoolDraws. The counts are read before the
+    // position, so that a value drawn between the reads is counted twice rather than not at all.
+    private static (long Room, long? Position) PoolRoom(uint seqoid, long own)
+    {
+        Reload();
+        if (!s_sequences.TryGetValue(seqoid, out (bool Ascending, List<(long Lo, long Hi, string State)> Blocks) sequence) ||
+            sequence.Blocks.FindIndex(block => block.State == "active") is not (int index and >= 0))
+        {
+            return (0, null);
+        }
+
+        (long lo, long hi, _) = sequence.Blocks[index];
+        if (s_reservedActive.Contains((seqoid, lo)))
+        {
+            return (0, null);
+        }
+
+        WorfDrawer drawer = Drawer(seqoid);
+        if (ReadPosition(seqoid) is not long position)
+        {
+            return (0, null);
+        }
+
+        decimal step = Step(seqoid);
+        decimal tail = ((decimal)hi - lo) / 20;
+        decimal left = (sequence.Ascending ? hi - tail - position : position - lo - tail) / step;
+        left -= drawer.Promised + Math.Max(Pooled(seqoid, drawer) - own, 0) + drawer.Statements;
+        decimal most = Math.Min(PoolDraws, Math.Max(((decimal)hi - lo) / step / 20, 1));
+        return (left <= 0 ? 0 : (long)Math.Min(left / 2, most), position);
+    }
+
+    // Sets a sequence's pool, under the shared table's lock: first, at no place yet, as a filler that finds no other
+    // filling it, the place found or made for the sequence, its promise counting the draws it gave since it was
+    // filled before and those it is about to hold, with none to take yet; then, at that place, the draws it holds,
+    // given where nothing changed meanwhile. Returns the place, or -1 for a pool another backend fills or none had room
+    // for.
+    private static unsafe int SetPool(uint seqoid, int place, long room, long changes, long stamp, bool give)
+    {
+        uint dboid = DatabaseId();
+        long key = PoolKey(dboid, seqoid);
+        using PgLwLockExclusiveGuard<WorfDrawers, WorfDrawer> guard = Drawers.Exclusive();
+        if (place < 0)
+        {
+            int free = -1;
+            for (int probe = 0, i = Slot(dboid, seqoid); probe < MaxDrawers; probe++, i = (i + 1) % MaxDrawers)
+            {
+                if (guard[i].Dboid == dboid && guard[i].Seqoid == seqoid)
+                {
+                    place = i;
+                    break;
+                }
+
+                if (free < 0 && (guard[i].Dboid == 0 || guard[i] is { Statements: 0, Waiting: 0, Switching: 0, Promised: 0, Pooled: 0 }))
+                {
+                    free = i;
+                }
+
+                if (guard[i].Dboid == 0)
+                {
+                    break;
+                }
+            }
+
+            if (place < 0)
+            {
+                if (free < 0 || room <= 0)
+                {
+                    return -1;
+                }
+
+                place = free;
+                guard[place] = new WorfDrawer { Dboid = dboid, Seqoid = seqoid };
+                ResetPool(place, key);
+            }
+        }
+        else if (guard[place].Dboid != dboid || guard[place].Seqoid != seqoid)
+        {
+            return -1;
+        }
+
+        long* pool = Pools() + (place * WorfDrawPools.EntryLongs);
+        WorfDrawer drawer = guard[place];
+        if (!give)
+        {
+            // One filler at a time: another that started less than a second ago fills the pool.
+            long filling = Volatile.Read(ref pool[WorfDrawPools.Filling]);
+            if (filling != 0 && stamp - filling < Stopwatch.Frequency)
+            {
+                return -1;
+            }
+
+            // The draws the pool gave since it was filled are counted until it is filled again, as a statement that
+            // took one may still be drawing it; a pool another sequence's was gave none of this one's.
+            long left = Math.Max(Interlocked.Exchange(ref pool[WorfDrawPools.Draws], 0), 0);
+            long gave = Volatile.Read(ref pool[WorfDrawPools.Key]) == key && drawer.PoolLo == ActiveLo(seqoid) ? Math.Max(drawer.Pooled - drawer.PoolGave - left, 0) : 0;
+            Volatile.Write(ref pool[WorfDrawPools.Filling], stamp);
+            Volatile.Write(ref pool[WorfDrawPools.Key], key);
+            Volatile.Write(ref pool[WorfDrawPools.Epoch], changes);
+            Repool(ref drawer, gave, gave + Math.Max(room, 0));
+            drawer.PoolLo = ActiveLo(seqoid) ?? 0;
+        }
+        else
+        {
+            if (Volatile.Read(ref pool[WorfDrawPools.Filling]) != stamp)
+            {
+                return -1;
+            }
+
+            Repool(ref drawer, drawer.PoolGave, drawer.PoolGave + Math.Max(room, 0));
+            Volatile.Write(ref pool[WorfDrawPools.Draws], Math.Max(room, 0));
+            Volatile.Write(ref pool[WorfDrawPools.Filling], 0);
+        }
+
+        guard[place] = drawer;
+        s_poolPlaces[seqoid] = place;
+        s_poolDatabase = dboid;
+        return place;
+    }
+
+    // Sets a pool's promise in its entry, and in the count every backend reads first.
+    private static void Repool(ref WorfDrawer drawer, long gave, long pooled)
+    {
+        if (pooled != drawer.Pooled)
+        {
+            _ = PgAtomic.Add(SequenceRanges.PromisedDraws, pooled - drawer.Pooled);
+        }
+
+        drawer.PoolGave = gave;
+        drawer.Pooled = pooled;
+    }
+
+    // Empties the pool at a place in the shared table, for the sequence a key names.
+    private static unsafe void ResetPool(int place, long key)
+    {
+        long* pool = Pools() + (place * WorfDrawPools.EntryLongs);
+        _ = Interlocked.Exchange(ref pool[WorfDrawPools.Draws], 0);
+        Volatile.Write(ref pool[WorfDrawPools.Epoch], 0);
+        Volatile.Write(ref pool[WorfDrawPools.Filling], 0);
+        Volatile.Write(ref pool[WorfDrawPools.Key], key);
     }
 
     /// <summary>
@@ -5480,14 +6305,21 @@ internal static partial class SequenceRangeGuard
                 SequenceRanges.LocalVersion == s_localVersion && (seqoid == s_snowflake || !s_sequences.ContainsKey(seqoid));
         }
 
+        // A draw with none counted for it takes one from the sequence's pool, where it has one.
+        bool pooled = false;
         if (left < 1)
         {
-            return false;
+            if (!TakeFromPool(seqoid))
+            {
+                return false;
+            }
+
+            pooled = true;
         }
 
         // The draws taken of the count are told to the shared table once there are a few, which takes its lock.
         ref (long Promised, long Drawn) promised = ref CollectionsMarshal.GetValueRefOrNullRef(s_promised, seqoid);
-        bool counted = !Unsafe.IsNullRef(ref promised);
+        bool counted = !pooled && !Unsafe.IsNullRef(ref promised);
         if (counted && promised.Drawn + 1 >= Math.Max(PromiseBatch, promised.Promised / 8))
         {
             return false;
@@ -5509,7 +6341,11 @@ internal static partial class SequenceRangeGuard
             s_drawingFast = true;
         }
 
-        left--;
+        if (!pooled)
+        {
+            left--;
+        }
+
         if (counted)
         {
             promised.Drawn++;
@@ -5536,6 +6372,7 @@ internal static partial class SequenceRangeGuard
     // drawn from without its gate yet is checked first, as a call that starts is.
     private static unsafe ulong GuardedNextval(FunctionCallInfoBaseData* fcinfo)
     {
+        CatchUpTransaction();
         if (s_handedOff != 0 && s_handedOff == (nint)fcinfo->flinfo)
         {
             s_handedOff = 0;
@@ -5849,77 +6686,144 @@ internal static partial class SequenceRangeGuard
 
     private static void RegisterCounted() => RegisterEnd();
 
-    // Whether what the guard does as a transaction is prepared is registered for this transaction.
-    private static bool s_prepareRegistered;
-
-    /// <summary>
-    /// Registers, as PREPARE TRANSACTION starts, what the guard does as a transaction that drew is prepared: it
-    /// lets its gates go before, and forgets its statements after, as it does at a commit.
-    /// </summary>
-    internal static void RegisterPrepare()
-    {
-        if (!s_endRegistered || s_prepareRegistered)
-        {
-            return;
-        }
-
-        s_prepareRegistered = true;
-        _ = PgTransaction.RegisterCallback(PgTransactionEvent.PrePrepare, static () => _ = LetGates());
-        _ = PgTransaction.RegisterCallback(PgTransactionEvent.Prepare, static () => ForgetStatements(false));
-    }
+#if ANKUS_PG15
+    // Whether the transaction callback is on. PostgreSQL 15 reads a callback's entry in its list after the callback
+    // returns, so the callback can't take itself off: once on, it stays on, and passes over the transactions that
+    // took nothing.
+    private static bool s_endCallbackOn;
+#endif
 
     // Has the transaction forget, as it ends, what the guard notes of the statements that draw in it, and a
     // subtransaction that aborts what it notes of that one's: the statements counted among their sequences' drawers, the
     // draws they may take without a check, the plan nodes that count down, and the gates. The transaction takes the
     // callbacks on once, with its first such statement.
-    private static void RegisterEnd()
+    private static unsafe void RegisterEnd()
     {
-        if (s_endRegistered)
+        if (!s_endRegistered)
+        {
+            CatchUpTransaction();
+            s_endRegistered = true;
+#if ANKUS_PG15
+            if (!s_endCallbackOn)
+            {
+                s_endCallbackOn = true;
+                NativeMethods.RegisterXactCallback(EndCallback, null);
+            }
+#else
+            NativeMethods.RegisterXactCallback(EndCallback, null);
+#endif
+        }
+
+        // What the guard notes of a subtransaction is forgotten or passed on as it ends, which only one within the
+        // transaction's own has to tell.
+        if (s_subtransactionsRegistered || NativeMethods.GetCurrentTransactionNestLevel() <= 1)
         {
             return;
         }
 
-        // What a transaction's preparing takes is registered as PREPARE TRANSACTION comes, with RegisterPrepare:
-        // each registration costs every statement that draws, and few transactions are prepared.
-        s_endRegistered = true;
-        _ = PgTransaction.RegisterCallback(PgTransactionEvent.Commit, static () => ForgetStatements(false));
-        _ = PgTransaction.RegisterCallback(PgTransactionEvent.Abort, static () => ForgetStatements(true));
-        _ = PgTransaction.RegisterSubtransactionCallback(PgSubtransactionEvent.Commit, static (subxact, parent) => PassGatesToParent(subxact.Value, parent.Value));
-        _ = PgTransaction.RegisterSubtransactionCallback(PgSubtransactionEvent.Abort, static (aborted, parent) =>
+        s_subtransactionsRegistered = true;
+        NativeMethods.RegisterSubXactCallback(SubtransactionEndCallback, null);
+    }
+
+    // Sees the transaction that took the callbacks end, or be prepared, and then takes them off: it lets the gates go
+    // before a transaction is prepared, forgets the statements and the conditions retired as it ends or is prepared,
+    // and lets the rest of the events go by. PostgreSQL lets a callback take itself off as it runs from version 16.
+    private static unsafe void TransactionEnding(XactEvent xactEvent, void* arg)
+    {
+        _ = arg;
+#if ANKUS_PG15
+        if (!s_endRegistered)
         {
-            ForgetGatesOf(aborted.Value);
-            if (s_routing.RemoveAll(routed => routed.Subxact >= aborted.Value) > 0)
-            {
-                s_routedMarked.Clear();
-            }
+            return;
+        }
 
-            foreach (nint queryDesc in s_countedNodes.Where(entry => entry.Value.Subxact >= aborted.Value).Select(entry => entry.Key).ToList())
-            {
-                ForgetCounted(queryDesc);
-            }
+#endif
+        if (xactEvent == XactEvent.XACT_EVENT_PRE_PREPARE)
+        {
+            _ = LetGates();
+            return;
+        }
 
-            foreach ((int, nint, uint, uint Seqoid) drawer in s_ungatedDrawers.Where(drawer => drawer.Subxact >= aborted.Value).ToList())
+        if (xactEvent is not (XactEvent.XACT_EVENT_COMMIT or XactEvent.XACT_EVENT_ABORT or XactEvent.XACT_EVENT_PREPARE))
+        {
+            return;
+        }
+
+        bool subtransactions = s_subtransactionsRegistered;
+#if !ANKUS_PG15
+        NativeMethods.UnregisterXactCallback(EndCallback, null);
+#endif
+        if (subtransactions)
+        {
+            NativeMethods.UnregisterSubXactCallback(SubtransactionEndCallback, null);
+        }
+
+        try
+        {
+            ForgetStatements(xactEvent == XactEvent.XACT_EVENT_ABORT);
+        }
+        finally
+        {
+            if (s_retiringConditions)
             {
-                CountDrawer(drawer.Seqoid, -1);
-                _ = s_ungatedDrawers.Remove(drawer);
+                FreeRetiredConditions();
             }
-        });
+        }
+    }
+
+    // Passes what the guard notes of a subtransaction that commits to its parent, and forgets what it notes of one
+    // that aborts.
+    private static unsafe void SubtransactionEnding(SubXactEvent subxactEvent, uint subxact, uint parent, void* arg)
+    {
+        _ = arg;
+        if (subxactEvent == SubXactEvent.SUBXACT_EVENT_COMMIT_SUB)
+        {
+            PassGatesToParent(subxact, parent);
+            return;
+        }
+
+        if (subxactEvent != SubXactEvent.SUBXACT_EVENT_ABORT_SUB)
+        {
+            return;
+        }
+
+        ForgetGatesOf(subxact);
+        if (s_routing.RemoveAll(routed => routed.Subxact >= subxact) > 0)
+        {
+            s_routedMarked.Clear();
+        }
+
+        foreach (nint queryDesc in s_countedNodes.Where(entry => entry.Value.Subxact >= subxact).Select(entry => entry.Key).ToList())
+        {
+            ForgetCounted(queryDesc);
+        }
+
+        foreach ((int, nint, uint, uint Seqoid) drawer in s_ungatedDrawers.Where(drawer => drawer.Subxact >= subxact).ToList())
+        {
+            CountDrawer(drawer.Seqoid, -1);
+            _ = s_ungatedDrawers.Remove(drawer);
+        }
     }
 
     private static void ForgetStatements(bool aborted)
     {
         s_endRegistered = false;
-        s_prepareRegistered = false;
+        s_subtransactionsRegistered = false;
+        s_localTransaction = 0;
+        s_uncountedDrawers.Clear();
         s_routing.Clear();
         s_routedMarked.Clear();
         ForgetUngatedDrawers();
         ForgetUngated();
 
         // No statement waits for a switch once its transaction has ended.
-        foreach ((uint seqoid, (int waiting, long lo)) in s_waitingFor.ToList())
+        if (s_waitingFor.Count > 0)
         {
-            CountDrawer(seqoid, 0, -waiting, waitingFor: lo);
-            _ = s_waitingFor.Remove(seqoid);
+            foreach ((uint seqoid, (int waiting, long lo)) in s_waitingFor.ToList())
+            {
+                CountDrawer(seqoid, 0, -waiting, waitingFor: lo);
+                _ = s_waitingFor.Remove(seqoid);
+            }
         }
 
         // The statements of a transaction that aborts end without ExecutorEnd.
@@ -5969,7 +6873,7 @@ internal static partial class SequenceRangeGuard
             return;
         }
 
-        RegisterEnd();
+        NoteLocalState();
         foreach (uint seqoid in sequences)
         {
             _ = s_drawingUngated.TryAdd(seqoid, 0);
@@ -6010,9 +6914,12 @@ internal static partial class SequenceRangeGuard
 
     private static void ForgetUngated()
     {
-        foreach (uint seqoid in s_promised.Keys.ToList())
+        if (s_promised.Count > 0)
         {
-            Promise(seqoid, 0);
+            foreach (uint seqoid in s_promised.Keys.ToList())
+            {
+                Promise(seqoid, 0);
+            }
         }
 
         s_shareRuns.Clear();
@@ -6035,6 +6942,7 @@ internal static partial class SequenceRangeGuard
             return;
         }
 
+        CountDeferred();
         s_countingDown = true;
         try
         {
@@ -6185,6 +7093,14 @@ internal static partial class SequenceRangeGuard
 
             // The position the check has just read serves, where it read one.
             WakeAhead(seqoid, s_shortAt.Seqoid == seqoid && (gated || !StatementGated(seqoid)) ? s_shortAt.Position : Position(seqoid), Math.Max(count, 1));
+
+            // The statements that draw once after this one take their draws from the sequence's pool, which this
+            // one fills, having checked the sequence, where it finds the pool empty.
+            if (gated || !StatementGated(seqoid))
+            {
+                FillPoolIfEmpty(seqoid);
+            }
+
             return;
         }
 
@@ -6196,6 +7112,12 @@ internal static partial class SequenceRangeGuard
         }
 
         WakeAhead(seqoid, position, s_drawingUngated[seqoid] + Math.Max(count, 1));
+
+        // A statement that drew the pool empty fills it again, once it has its own count, for the statements after it.
+        if (gated || !StatementGated(seqoid))
+        {
+            FillPoolIfEmpty(seqoid);
+        }
     }
 
     // Wakes the range worker where the draws a statement is about to take without its sequence's gate bring the
@@ -6376,7 +7298,7 @@ internal static partial class SequenceRangeGuard
             return;
         }
 
-        if (ended && s_ungatedDrawers.Count > 0)
+        if (ended && (s_ungatedDrawers.Count > 0 || s_uncountedDrawers.Count > 0))
         {
             EndDrawing(queryDesc);
         }
@@ -6415,7 +7337,7 @@ internal static partial class SequenceRangeGuard
         s_drawAgainWithin.Clear();
 
         // A block's functions, which were counted among their sequences' drawers outside any statement, draw no more.
-        if (s_ungatedDrawers.Count > 0)
+        if (s_ungatedDrawers.Count > 0 || s_uncountedDrawers.Count > 0)
         {
             EndDrawing(0);
         }
@@ -6669,6 +7591,7 @@ internal static partial class SequenceRangeGuard
     /// <param name="change">One as it starts, minus one as it ends.</param>
     internal static void CountCommand(int change)
     {
+        CatchUpTransaction();
         // A command that failed left what its statements drew from noted.
         if (change > 0 && s_commandDepth == 0)
         {
@@ -6708,6 +7631,11 @@ internal static partial class SequenceRangeGuard
     private static void Promise(uint seqoid, long rows)
     {
         long change = rows - s_promised.GetValueOrDefault(seqoid).Promised;
+        if (change > 0)
+        {
+            RegisterEnd();
+        }
+
         if (change != 0)
         {
             CountDrawer(seqoid, 0, promised: change);
@@ -6766,10 +7694,30 @@ internal static partial class SequenceRangeGuard
 
     private const long PromiseBatch = 16;
 
-    // The draws other backends' statements may take from a sequence before they check it again, read from the shared
-    // table only while some statement anywhere may.
+    // The draws other backends' statements may take from a sequence before they check it again, those its pool holds
+    // among them, read from the shared table only while some statement anywhere may.
     private static long PromisedElsewhere(uint seqoid)
-        => SequenceRanges.PromisedDraws.Value == 0 ? 0 : Math.Max(Drawer(seqoid).Promised - s_promised.GetValueOrDefault(seqoid).Promised, 0);
+    {
+        if (SequenceRanges.PromisedDraws.Value == 0)
+        {
+            return 0;
+        }
+
+        WorfDrawer drawer = Drawer(seqoid);
+        return Math.Max(drawer.Promised - s_promised.GetValueOrDefault(seqoid).Promised, 0) + Pooled(seqoid, drawer);
+    }
+
+    // The values a sequence's pool holds back, as its entry in the shared table counts them: none once the sequence
+    // has switched from the block the pool was filled from, as the blocks this backend last read have it. A switch
+    // that moves the sequence waits for the transactions that called nextval, and draws from the pool after it take
+    // their values from the new block, as any draw does.
+    private static long Pooled(uint seqoid, WorfDrawer drawer)
+        => drawer.Pooled != 0 && ActiveLo(seqoid) == drawer.PoolLo ? drawer.Pooled : 0;
+
+    // The start of a sequence's active block, as this backend last read the blocks, or null for none.
+    private static long? ActiveLo(uint seqoid)
+        => s_sequences.TryGetValue(seqoid, out (bool Ascending, List<(long Lo, long Hi, string State)> Blocks) sequence) &&
+            sequence.Blocks.FindIndex(block => block.State == "active") is int index and >= 0 ? sequence.Blocks[index].Lo : null;
 
     /// <summary>
     /// Notes a COPY FROM, whose defaults and condition start before its rows, the CHECK constraints of the domains of the
@@ -6783,6 +7731,7 @@ internal static partial class SequenceRangeGuard
     /// <param name="condition">The text of the COPY's WHERE condition, as <see cref="CopyConditionText"/> reads it.</param>
     internal static void StartingCopy(uint relid, short[]? columns, bool defaults, string condition = "")
     {
+        CatchUpTransaction();
         Starting(() => Draws(CopyDefaultsText(relid, columns, defaults) + " " + condition + " " + WrittenChecks([relid])), copy: true);
 
         // An identity column's default starts no call of nextval, so what the start of one notes of a COPY's is
@@ -6818,6 +7767,7 @@ internal static partial class SequenceRangeGuard
     /// <param name="names">The names of the columns it reads, or null for all of them.</param>
     internal static unsafe void StartingCopy(RelationData* relation, List* names)
     {
+        CatchUpTransaction();
         short[]? columns = null;
         if (names is not null)
         {
@@ -6844,6 +7794,7 @@ internal static partial class SequenceRangeGuard
     /// <param name="sent">Whether the row carries each column, by its index.</param>
     internal static void StartingDefaults(uint relid, bool[] sent)
     {
+        CatchUpTransaction();
         short[] columns = [.. Enumerable.Range(0, sent.Length).Where(i => sent[i]).Select(i => (short)(i + 1))];
         string key = string.Join(',', columns);
         Starting(() =>
@@ -6871,6 +7822,7 @@ internal static partial class SequenceRangeGuard
     /// <returns>Whether it noted the statement.</returns>
     internal static unsafe bool StartingUtility(Node* parsetree)
     {
+        CatchUpTransaction();
         switch (parsetree->type)
         {
             case NodeTag.T_AlterTableStmt:
@@ -6924,6 +7876,7 @@ internal static partial class SequenceRangeGuard
     /// <returns>Whether it noted the statement.</returns>
     internal static unsafe bool StartingRun(QueryDesc* queryDesc)
     {
+        CatchUpTransaction();
         PlannedStmt* statement = queryDesc->plannedstmt;
         if (statement is null)
         {
@@ -7510,7 +8463,6 @@ internal static partial class SequenceRangeGuard
             _ = s_steps.Remove(relid);
         }
 
-        s_namedByText.Clear();
         s_drawsByText.Clear();
         s_writtenCalls.Clear();
         Worf.ForgetCatalogs();
@@ -7584,6 +8536,7 @@ internal static partial class SequenceRangeGuard
         s_defaultsText.Clear();
         s_writtenCalls.Clear();
         s_domainDraws = null;
+        s_inertDomains.Clear();
         s_guardFunctions.Clear();
         Worf.ForgetCatalogs();
         s_tablesStamp++;
@@ -7594,7 +8547,6 @@ internal static partial class SequenceRangeGuard
 
         s_plpgsqlCasts.Clear();
         s_checksUnnamed.Clear();
-        s_namedByText.Clear();
         s_drawsByText.Clear();
         s_subscriptionDraws.Clear();
 
@@ -8034,6 +8986,7 @@ internal static partial class SequenceRangeGuard
     /// </summary>
     internal static void BeforeNextval()
     {
+        CatchUpTransaction();
         // worf's own reading of what a statement names starts no call of the statement's, and a statement that goes
         // by what the guard kept of it starts its calls as it did when the guard read them.
         if (s_namingGrantors || s_settledStarting.Query != 0)
@@ -8129,7 +9082,7 @@ internal static partial class SequenceRangeGuard
             // A PL/pgSQL expression starts once a transaction, as the function runs a statement of its own; a sequence whose
             // switch gate the statement holds waits as the gate is taken.
             uint snowflake = Worf.CatalogOid("snowflake_node");
-            HashSet<uint>? named = s_sequences.Count == 0 ? null : plpgsql ? SimpleNamed(simple) : starting is null ? null : StatementNamed(starting);
+            HashSet<uint>? named = s_sequences.Count == 0 ? null : plpgsql ? SimpleNamed(simple) : starting?.Draws.Called;
 
             // A PL/pgSQL expression whose calls don't name their sequence, as one computed as it runs, may draw from
             // any, and its function's statements count down for each; and so may a statement's, as a name a column holds
@@ -8163,7 +9116,8 @@ internal static partial class SequenceRangeGuard
 
             // The sequences whose grantors haven't answered, in the order of their OIDs, so that a statement that waits
             // for several waits for them, and names the first, in the same order however the grantors were read.
-            List<uint> unconfirmed = [.. s_grantors.Where(entry => entry.Key != snowflake && !s_confirmedSequences.Contains(entry.Key)).Select(entry => entry.Key).Order()];
+            List<uint> unconfirmed = s_grantors.Count == 0 || s_grantors.Keys.All(seqoid => seqoid == snowflake || s_confirmedSequences.Contains(seqoid)) ? s_noneUnconfirmed
+                : [.. s_grantors.Where(entry => entry.Key != snowflake && !s_confirmedSequences.Contains(entry.Key)).Select(entry => entry.Key).Order()];
             if (unconfirmed.Count > 0)
             {
                 // Within PL/pgSQL, a call starts as an expression of the function's starts, or C code starts it within an
@@ -8236,6 +9190,13 @@ internal static partial class SequenceRangeGuard
                 CountFunction(again);
                 CountUngated([.. switching.Where(seqoid => !again.Contains(seqoid))]);
             }
+
+            // A plan that names its sequences is counted among their drawers once a row checks one, before the check:
+            // a statement that draws once from the sequence's pool checks nothing, and holds nothing back.
+            else if (!anyOf && starting.Planned)
+            {
+                DeferCount(switching);
+            }
             else
             {
                 CountUngated(switching);
@@ -8293,6 +9254,9 @@ internal static partial class SequenceRangeGuard
             Settle(starting, counted.Count > 0 ? down : [], anyOf);
         }
     }
+
+    // The sequences whose grantors haven't answered, where every one has.
+    private static readonly List<uint> s_noneUnconfirmed = [];
 
     // Notes what a VALUES row's call came to, with what the guard had read then, for the row's next calls.
     private static unsafe void Settle(WorfStartingStatement starting, List<uint> counted, bool unnamed)
@@ -8509,41 +9473,6 @@ internal static partial class SequenceRangeGuard
         => starting is null || starting.Draws.Unnamed || starting.Looked > starting.Draws.Calls ? null : starting.Draws.Called;
 
     /// <summary>
-    /// Finds the sequences the calls of nextval of the statement starting name, kept by the statement's text, the
-    /// search path and the role it runs as, unless it has parameters, until a table, a type, a constraint, a function or
-    /// a schema changes, or the managed sequences do, so that a statement run again doesn't read its plan's text again.
-    /// </summary>
-    private static HashSet<uint> StatementNamed(WorfStartingStatement starting)
-    {
-        if (starting.Text is not string text)
-        {
-            return starting.Draws.Called;
-        }
-
-        // The search path's "$user" stands for the role the statement runs as.
-        WatchTables();
-        uint user;
-        unsafe
-        {
-            user = NativeMethods.GetUserId();
-        }
-
-        (string Text, string Path, uint User) key = (text, SearchPath(), user);
-        if (!s_namedByText.TryGetValue(key, out HashSet<uint>? named))
-        {
-            named = starting.Draws.Called;
-            if (s_namedByText.Count >= 1000)
-            {
-                s_namedByText.Clear();
-            }
-
-            s_namedByText[key] = named;
-        }
-
-        return named;
-    }
-
-    /// <summary>
     /// Finds the sequences the nextval calls of the PL/pgSQL expression starting name, whether or not they name every
     /// call's, once for the expression as it starts, or null for one PL/pgSQL doesn't start itself.
     /// </summary>
@@ -8635,6 +9564,7 @@ internal static partial class SequenceRangeGuard
     /// <param name="update">Whether the row updates one, rather than being inserted.</param>
     internal static void WritingRow(uint relid, bool update)
     {
+        CatchUpTransaction();
         bool quiet;
         unsafe
         {
@@ -9989,6 +10919,7 @@ internal static partial class SequenceRangeGuard
         {
             if (s_unitGates.Remove(seqoid))
             {
+                RegisterGates();
                 s_gates[seqoid] = subxact;
                 CountDrawer(seqoid, 1);
             }
@@ -10281,11 +11212,22 @@ internal static partial class SequenceRangeGuard
 
                 drawer.Switching = Math.Max(drawer.Switching + switching, 0);
                 drawer.Promised = Math.Max(drawer.Promised + promised, 0);
+
+                // A switch that starts empties the sequence's pool and lets its promise go: it waits for the draws
+                // under way, those of the pool's that statements took among them, before it moves the sequence.
+                if (switching > 0 && (drawer.Pooled != 0 || drawer.PoolGave != 0))
+                {
+                    ResetPool(i, PoolKey(dboid, seqoid));
+                    Repool(ref drawer, 0, 0);
+                }
+
                 guard[i] = drawer;
+                s_poolPlaces[seqoid] = i;
+                s_poolDatabase = dboid;
                 return;
             }
 
-            if (free < 0 && (guard[i].Dboid == 0 || guard[i] is { Statements: 0, Waiting: 0, Switching: 0, Promised: 0 }))
+            if (free < 0 && (guard[i].Dboid == 0 || guard[i] is { Statements: 0, Waiting: 0, Switching: 0, Promised: 0, Pooled: 0 }))
             {
                 free = i;
             }
@@ -10308,6 +11250,9 @@ internal static partial class SequenceRangeGuard
                 WaitingFor = waiting > 0 ? waitingFor : 0,
                 Switching = Math.Max(switching, 0),
             };
+            ResetPool(free, PoolKey(dboid, seqoid));
+            s_poolPlaces[seqoid] = free;
+            s_poolDatabase = dboid;
         }
     }
 
@@ -10555,9 +11500,12 @@ internal static partial class SequenceRangeGuard
     private static void ForgetGates()
     {
         s_rowsDrawing.Clear();
-        foreach (uint seqoid in s_gates.Keys.Where(seqoid => !s_unitGates.Contains(seqoid)))
+        if (s_gates.Count > 0)
         {
-            CountDrawer(seqoid, -1);
+            foreach (uint seqoid in s_gates.Keys.Where(seqoid => !s_unitGates.Contains(seqoid)))
+            {
+                CountDrawer(seqoid, -1);
+            }
         }
 
         s_gates.Clear();
@@ -12546,8 +13494,7 @@ internal static partial class SequenceRangeGuard
         if (signature != s_managedSignature)
         {
             s_managedSignature = signature;
-            s_namedByText.Clear();
-            s_drawsByText.Clear();
+                s_drawsByText.Clear();
         }
 
         s_version = version;

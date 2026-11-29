@@ -99,7 +99,7 @@ public sealed partial class DocumentationTests
         Assert.Contains("Where the next row draws straight away, they keep the gate and let it go when a switch waits for it. They look for a waiting switch at each row, or every tenth of a millisecond when rows take less.",
             s_sequenceRanges, "statements that keep the gate from row to row (2300)");
         Assert.DoesNotContain("hold the gate only while they work out a row", s_sequenceRanges, "statements that keep the gate from row to row (2300)");
-        Assert.Contains("Other draws, such as those of `SELECT nextval(...)` or of a PL/pgSQL assignment in a loop, take the gate only when they have to check the block, as a statement's first draw does, or the first by a PL/pgSQL expression in a transaction. The draws between hold nothing, and a switch waits only for the ones under way.",
+        Assert.Contains("Other draws, such as those of `SELECT nextval(...)` or of a PL/pgSQL assignment in a loop, take the gate only when they have to check the block. A check also fills a shared pool of the sequence's numbers, which later statements draw from without one, so a statement that draws once usually checks nothing. The draws between hold nothing, and a switch waits only for the ones under way.",
             s_sequenceRanges, "draws that hold no gate (2301, 2500, 2501, the thirty-sixth review's rows)");
         Assert.Contains("worf can't always reach a statement's calls one by one, for example where another extension uses PostgreSQL's hook for function calls. Such statements check before each row instead and hold the gate while they work out a row.",
             s_sequenceRanges, "statements that check before each row");

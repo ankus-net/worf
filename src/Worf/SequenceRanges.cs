@@ -4093,7 +4093,19 @@ internal static unsafe partial class SequenceRanges
     /// Gets whether this node is a standby, or still finishing its promotion.
     /// </summary>
     /// <returns>Whether recovery is in progress.</returns>
-    internal static bool Recovering() => NativeMethods.RecoveryInProgress();
+    internal static bool Recovering()
+    {
+        // A server that has left recovery never goes back to it, so once a backend finds it out, it asks no more.
+        if (s_recovered)
+        {
+            return false;
+        }
+
+        s_recovered = !NativeMethods.RecoveryInProgress();
+        return !s_recovered;
+    }
+
+    private static bool s_recovered;
 
     /// <summary>
     /// Gets how long a neighbor's report counts as current: a link exchanges at least once an exchange interval, so one

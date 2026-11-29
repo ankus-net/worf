@@ -8,27 +8,19 @@ namespace Worf;
 /// <param name="draws">Reads the calls: the sequences they name, how many there are, and whether one names none.</param>
 /// <param name="context">The error context, as <c>error_context_stack</c> holds it.</param>
 /// <param name="explained">Whether the statement is only explained, as EXPLAIN without ANALYZE starts it.</param>
-/// <param name="text">Reads the statement's own text, as the client sent it, or null when it has none or has
-/// parameters, whose values a plan may hold.</param>
 /// <param name="running">The statement running, as a QueryDesc, whose expressions start as it runs, or zero.</param>
 /// <param name="planned">Whether a statement's plan starts, whose rows the guard then counts.</param>
 /// <param name="compiles">Whether PostgreSQL compiles the plan's expressions with JIT, where it has a JIT provider.</param>
 /// <param name="copy">Whether the statement is a COPY FROM, whose tables' expressions start as its rows come.</param>
 internal sealed class WorfStartingStatement(Func<(HashSet<uint> Called, int Calls, bool Unnamed)> draws, nint context, bool explained,
-    Func<string?>? text = null, nint running = 0, bool planned = false, bool compiles = false, bool copy = false)
+    nint running = 0, bool planned = false, bool compiles = false, bool copy = false)
 {
     private (HashSet<uint> Called, int Calls, bool Unnamed)? _draws;
-    private string? _text;
 
     /// <summary>
     /// Gets the calls of nextval the expressions make.
     /// </summary>
     internal (HashSet<uint> Called, int Calls, bool Unnamed) Draws => _draws ??= draws();
-
-    /// <summary>
-    /// Gets the statement's own text, or null.
-    /// </summary>
-    internal string? Text => _text ??= text?.Invoke();
 
     /// <summary>
     /// Gets or sets how many of the calls have started.

@@ -147,8 +147,9 @@ holds the gate while it waits for something else, such as
 PostgreSQL ends one of the statements with SQLSTATE `40P01`.
 
 Other draws, such as those of `SELECT nextval(...)` or of a PL/pgSQL assignment in a loop, take the gate only when
-they have to check the block, as a statement's first draw does, or the first by a PL/pgSQL expression in a
-transaction. The draws between hold nothing, and a switch waits only for the ones under way. They cost about what
+they have to check the block. A check also fills a shared pool of the sequence's numbers, which later statements draw
+from without one, so a statement that draws once usually checks nothing. The draws between hold nothing, and a switch
+waits only for the ones under way. They cost about what
 draws from a plain sequence do, and the statements around them cost nothing extra. A cursor between fetches, a client
 that reads slowly and a transaction left idle hold nothing, so they don't delay a switch.
 

@@ -41,6 +41,12 @@ internal sealed class WorfSettledInsert
     internal required (int Step, uint Seqoid, bool Identity)[] Draws { get; init; }
 
     /// <summary>
+    /// Gets a value indicating whether a step of that expression jumps to another, whose place a bracket put in before
+    /// it moves.
+    /// </summary>
+    internal required bool Jumps { get; init; }
+
+    /// <summary>
     /// Gets the column whose value the guard's trigger sets against the value drawn, where the table's own triggers
     /// may change a row, or zero where the rows skip the trigger.
     /// </summary>

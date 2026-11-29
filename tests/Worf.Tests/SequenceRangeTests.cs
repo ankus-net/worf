@@ -1541,6 +1541,44 @@ public sealed partial class SequenceRangeTests
     }
 
     /// <summary>
+    /// An exchange call that runs out of time says where its time went: the provider's log gives what it was doing as it
+    /// was cancelled, since how far into the call, and how long it waited for the provider's turn (2903). A call that
+    /// timed out said only which statement inside it was running, so a mesh test's timeout couldn't be told from a wait
+    /// for a lock or the provider's own slowness. Here node_a's grants each take five seconds, as a trigger on its
+    /// grants sleeps, so node_b's call for its next block runs out of its two seconds while node_a takes it in.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [TestMethod]
+    public async Task ExchangeCallsThatRunOutOfTimeSayWhereTheTimeWent()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using TestNode nodeA = await StartNodeAsync("node_a", token, "worf.sequence_range_timeout = 2000");
+        await using TestNode nodeB = await StartNodeAsync("node_b", token, "worf.sequence_range_timeout = 2000");
+        TestNode[] nodes = [nodeA, nodeB];
+        foreach (TestNode node in nodes)
+        {
+            _ = await node.SafePsqlAsync(Database, "CREATE TABLE t (id bigserial PRIMARY KEY, v text)", token);
+        }
+
+        _ = await nodeA.SafePsqlAsync(Database, "SELECT worf.enable_sequence_range('t_id_seq', participants := '{node_b}', range_size := 50)", token);
+        await SubscribeAsync(nodeB, "b_from_a", nodeA, token);
+        await WaitActiveAsync(nodes, token);
+        _ = await nodeA.SafePsqlAsync(Database, """
+            CREATE FUNCTION slow_grant() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN PERFORM pg_sleep(5); RETURN NULL; END$$;
+            CREATE TRIGGER slow_grant AFTER INSERT ON worf.sequence_range_grant FOR EACH ROW EXECUTE FUNCTION slow_grant();
+            """, token);
+        int logpos = nodeA.ReadLog().Length;
+
+        // node_b uses its blocks up, so it calls node_a for more.
+        Task inserting = InsertAsync(nodeB, 120, token);
+        const string Where = "sequence range exchange call from node node_b, taking in its message since ";
+        Assert.IsTrue(await nodeA.PollLogAsync(logpos, "canceling statement due to statement timeout", token), "node_b's call, timed out on node_a");
+        Assert.IsTrue(await nodeA.PollLogAsync(logpos, Where, token), "the line node_a's log gives the timed-out call");
+        _ = await nodeA.SafePsqlAsync(Database, "DROP TRIGGER slow_grant ON worf.sequence_range_grant", token);
+        await inserting;
+    }
+
+    /// <summary>
     /// An exchange call that finds its provider's turn taken waits for it for a third of its time and then answers
     /// that the turn didn't come, and the caller asks again, rather than wait until its statement times out (2903).
     /// The wait for the turn was the one wait of a call with no bound of its own, so a call behind exchanges that
@@ -4518,10 +4556,11 @@ public sealed partial class SequenceRangeTests
     /// <summary>
     /// A statement run again in a transaction that drew a managed sequence has its calls of nextval read once for its
     /// text, rather than from its plan's text each time it starts, which took the statement half as long again, and so
-    /// has a statement with parameters, as a driver sends its values, which makes none. The session's 60 inserts of 4,000
-    /// literal rows, and of 1,000 rows of parameters, have node_a log a read of a plan a few times at most, as a change
-    /// to a table has them read again. The reads are counted, where the inserts were timed against another session's,
-    /// which a busy machine upset.
+    /// has a statement with parameters, as a driver sends its values, which makes none. The session's 60 inserts of
+    /// 4,000 rows from generate_series have node_a log a read of a plan a few times at most, as a change to a table has
+    /// them read again. Its 60 inserts of 4,000 literal rows, and of 1,000 rows of parameters, whose values are plain,
+    /// have their calls read from their plans' nodes, so their plans' text is read none of those times. The reads are
+    /// counted, where the inserts were timed against another session's, which a busy machine upset.
     /// </summary>
     /// <returns>The test.</returns>
     [TestMethod]
@@ -4537,6 +4576,7 @@ public sealed partial class SequenceRangeTests
             "node_a drawing from a block of s1");
         string values = $"INSERT INTO vt VALUES {string.Join(", ", Enumerable.Range(1, 4000).Select(i => string.Create(CultureInfo.InvariantCulture, $"({i})")))}";
         string parameters = $"INSERT INTO vt VALUES {string.Join(", ", Enumerable.Range(1, 1000).Select(i => string.Create(CultureInfo.InvariantCulture, $"(${i})")))}";
+        const string Selected = "INSERT INTO vt SELECT g FROM generate_series(1, 4000) g";
         await using NpgsqlConnection drawing = await nodeA.OpenAsync(Database, token);
         await using NpgsqlTransaction transaction = await drawing.BeginTransactionAsync(token);
         await using (NpgsqlCommand drawOnce = new("SELECT nextval('s1')", drawing, transaction))
@@ -4544,7 +4584,7 @@ public sealed partial class SequenceRangeTests
             _ = await drawOnce.ExecuteNonQueryAsync(token);
         }
 
-        foreach (string sql in new[] { values, parameters })
+        foreach (string sql in new[] { values, parameters, Selected })
         {
             int logpos = nodeA.ReadLog().Length;
             await using NpgsqlCommand insert = new(sql, drawing, transaction);
@@ -4560,9 +4600,9 @@ public sealed partial class SequenceRangeTests
 
             int reads = nodeA.ReadLog()[logpos..].Split('\n').Count(line => line.Contains($"[{drawing.ProcessID}]", StringComparison.Ordinal) &&
                 line.Contains("read a statement's plan for its calls of nextval", StringComparison.Ordinal));
-            string what = sql == values ? "4,000 literal rows" : "1,000 rows of parameters";
-            Assert.IsGreaterThanOrEqualTo(1, reads, $"the reads of the plan of 60 inserts of {what} in a transaction that drew s1");
-            Assert.IsLessThanOrEqualTo(5, reads, $"the reads of the plan of 60 inserts of {what} in a transaction that drew s1");
+            string what = sql == values ? "4,000 literal rows" : sql == parameters ? "1,000 rows of parameters" : "4,000 rows from generate_series";
+            Assert.IsGreaterThanOrEqualTo(sql == Selected ? 1 : 0, reads, $"the reads of the plan of 60 inserts of {what} in a transaction that drew s1");
+            Assert.IsLessThanOrEqualTo(sql == Selected ? 5 : 0, reads, $"the reads of the plan of 60 inserts of {what} in a transaction that drew s1");
         }
 
         await transaction.RollbackAsync(token);
@@ -4571,8 +4611,9 @@ public sealed partial class SequenceRangeTests
     /// <summary>
     /// A statement that calls nextval of a sequence worf doesn't manage, in a database that has managed ones, has its
     /// plan read once for its text, as its call starts, rather than each time it runs, which cost a draw from a plain
-    /// sequence a tenth of the statement and a large insert into a table with a serial column far more: 60 runs of each
-    /// have node_a log a read of a plan a few times at most.
+    /// sequence a tenth of the statement and a large insert into a table with a serial column far more: 60 draws have
+    /// node_a log a read of a plan a few times at most. The insert, whose values are plain, has its calls read from its
+    /// plan's nodes, so its plan's text is read none of its 60 times.
     /// </summary>
     /// <returns>The test.</returns>
     [TestMethod]
@@ -4600,8 +4641,8 @@ public sealed partial class SequenceRangeTests
             int reads = nodeA.ReadLog()[logpos..].Split('\n').Count(line => line.Contains($"[{drawing.ProcessID}]", StringComparison.Ordinal) &&
                 line.Contains("read a statement's plan for its calls of nextval", StringComparison.Ordinal));
             string what = sql == values ? "inserts of 2,000 rows into a table with a serial column" : "draws from a plain sequence";
-            Assert.IsGreaterThanOrEqualTo(1, reads, $"the reads of the plan of 60 {what}");
-            Assert.IsLessThanOrEqualTo(5, reads, $"the reads of the plan of 60 {what}");
+            Assert.IsGreaterThanOrEqualTo(sql == values ? 0 : 1, reads, $"the reads of the plan of 60 {what}");
+            Assert.IsLessThanOrEqualTo(sql == values ? 0 : 5, reads, $"the reads of the plan of 60 {what}");
         }
     }
 
@@ -5895,6 +5936,217 @@ public sealed partial class SequenceRangeTests
     }
 
     /// <summary>
+    /// A command that draws once from a managed sequence costs what it costs over a plain one (3100): SELECT nextval
+    /// and one-row inserts into a table whose default draws and into one with an identity column, each sent 200 times,
+    /// a SELECT of 100 draws sent to the client 40 times, and an aggregate of 100,000 draws each take less than 1.1
+    /// times as long. They took 1.13 to 1.2 times as long: a command's first draw took the sequence's gate, read its
+    /// position and counted the command in the shared table, and its transaction took the callbacks that forget that
+    /// as it ends, each a call into PostgreSQL that runs in a subtransaction, and an aggregate's draws went through the
+    /// fmgr hook. Each form runs in sessions of its own, over the managed and the plain sequence in turn, and its
+    /// fastest of eight rounds counts, after two that warm the sessions up, measured again, four times at most, before
+    /// it counts as slow. The test runs alone, as other tests' load hides the difference, and on every version, as what
+    /// the guard does to a statement differs by version.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [TestMethod]
+    [DoNotParallelize]
+    [TestCategory("EveryVersion")]
+    public async Task CommandsThatDrawOnceCostWhatPlainOnesDo()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using TestNode nodeA = await StartNodeAsync("node_a", token);
+        static string Tables(string sequence) => $"""
+            CREATE TABLE dt_{sequence} (id bigint DEFAULT nextval('{sequence}'), v int);
+            CREATE TABLE identified_{sequence} (id bigint GENERATED ALWAYS AS IDENTITY, v int);
+            """;
+        _ = await nodeA.SafePsqlAsync(Database, $"""
+            CREATE SEQUENCE s1; CREATE SEQUENCE plain_s;
+            {Tables("s1")}
+            {Tables("plain_s")}
+            SELECT worf.enable_sequence_range('s1', participants := '{"{}"}', range_size := 100000000);
+            SELECT worf.enable_sequence_range('identified_s1_id_seq', participants := '{"{}"}', range_size := 100000000);
+            """, token);
+        Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT bool_and(state = 'active') FROM worf.sequence_ranges", token),
+            "node_a drawing from a block of each sequence");
+        (string What, string Statement, int Times)[] forms =
+        [
+            ("SELECT nextval", "SELECT nextval('{0}')", 200),
+            ("a one-row INSERT whose default draws", "INSERT INTO dt_{0} (v) VALUES (1)", 200),
+            ("a one-row INSERT into a table with an identity column", "INSERT INTO identified_{0} (v) VALUES (1)", 200),
+            ("a SELECT of 100 draws sent to the client", "SELECT nextval('{0}') FROM generate_series(1, 100)", 40),
+            ("an aggregate of 100,000 draws", "SELECT count(nextval('{0}')) FROM generate_series(1, 100000)", 1),
+        ];
+        List<string> slow = [];
+        foreach ((string what, string statement, int times) in forms)
+        {
+            string Text(string sequence) => statement.Replace("{0}", sequence, StringComparison.Ordinal);
+            TimeSpan managed = TimeSpan.MaxValue;
+            TimeSpan plain = TimeSpan.MaxValue;
+            for (int attempt = 0; attempt < 5 && (attempt == 0 || managed >= plain * 1.1); attempt++)
+            {
+                await using NpgsqlConnection withManaged = await nodeA.OpenAsync(Database, token);
+                await using NpgsqlConnection withPlain = await nodeA.OpenAsync(Database, token);
+                (NpgsqlConnection Connection, string Text, bool Managed)[] runs = [(withManaged, Text("s1"), true), (withPlain, Text("plain_s"), false)];
+                for (int round = 0; round < 10; round++)
+                {
+                    foreach ((NpgsqlConnection connection, string text, bool isManaged) in round % 2 == 0 ? runs : [.. runs.Reverse()])
+                    {
+                        Stopwatch timing = Stopwatch.StartNew();
+                        for (int i = 0; i < times; i++)
+                        {
+                            await using NpgsqlCommand run = new(text, connection) { CommandTimeout = 120 };
+                            await using NpgsqlDataReader reader = await run.ExecuteReaderAsync(token);
+                            while (await reader.ReadAsync(token))
+                            {
+                                _ = reader.GetValue(0);
+                            }
+                        }
+
+                        timing.Stop();
+                        if (round >= 2 && isManaged && timing.Elapsed < managed)
+                        {
+                            managed = timing.Elapsed;
+                        }
+                        else if (round >= 2 && !isManaged && timing.Elapsed < plain)
+                        {
+                            plain = timing.Elapsed;
+                        }
+                    }
+                }
+            }
+
+            if (managed >= plain * 1.1)
+            {
+                slow.Add($"{what} took {managed}, against {plain} over a plain sequence");
+            }
+        }
+
+        Assert.IsEmpty(slow, $"the commands, the fastest round of each, that took too long: {string.Join("; ", slow)}");
+    }
+
+    /// <summary>
+    /// INSERTs with their values written in, so that each statement's text is new, into a table whose default draws
+    /// from a managed sequence, cost what they cost in a database without worf, less than 1.1 times as long: one-row
+    /// inserts of a number, one-row inserts of a 30 kB text and a 4,000-row VALUES list. They took about 1.4, 2.9 and
+    /// 1.5 times as long, as the guard wrote out the plan of each statement it hadn't seen, the long value or list in
+    /// it, to find its calls of nextval, which it now reads from the plan's nodes. Each form runs in sessions of its
+    /// own, in each database in turn, the same new statements in both, and its fastest of eight rounds counts, after
+    /// two that warm the sessions up, measured again, four times at most, before it counts as slow. The test runs
+    /// alone, as other tests' load hides the difference, and on every version, as plans differ by version.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [TestMethod]
+    [DoNotParallelize]
+    [TestCategory("EveryVersion")]
+    public async Task InsertsWithTheirValuesWrittenInCostWhatTheyDoWithoutWorf()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using TestNode nodeA = await StartNodeAsync("node_a", token);
+        const string Tables = "CREATE SEQUENCE s1; CREATE TABLE dt (id bigint DEFAULT nextval('s1'), v bigint, note text)";
+        _ = await nodeA.SafePsqlAsync(Database, $"""
+            {Tables};
+            SELECT worf.enable_sequence_range('s1', participants := '{"{}"}', range_size := 100000000);
+            """, token);
+        _ = await nodeA.SafePsqlAsync(Database, "CREATE DATABASE bare", token);
+        _ = await nodeA.SafePsqlAsync("bare", Tables, token);
+        Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT bool_and(state = 'active') FROM worf.sequence_ranges", token),
+            "node_a drawing from a block of s1");
+        string padding = new('x', 30000);
+        (string What, Func<long, string[]> Statements)[] forms =
+        [
+            ("200 one-row INSERTs, each of a number of its own",
+                first => [.. Enumerable.Range(0, 200).Select(i => string.Create(CultureInfo.InvariantCulture, $"INSERT INTO dt (v) VALUES ({first + i})"))]),
+            ("20 one-row INSERTs, each of a 30 kB text of its own",
+                first => [.. Enumerable.Range(0, 20).Select(i => string.Create(CultureInfo.InvariantCulture, $"INSERT INTO dt (v, note) VALUES ({first + i}, '{first + i}-{padding}')"))]),
+            ("an INSERT of a 4,000-row VALUES list",
+                first => [$"INSERT INTO dt (v) VALUES {string.Join(", ", Enumerable.Range(0, 4000).Select(i => string.Create(CultureInfo.InvariantCulture, $"({first + i})")))}"]),
+        ];
+        long next = 0;
+        List<string> slow = [];
+        foreach ((string what, Func<long, string[]> statements) in forms)
+        {
+            TimeSpan managed = TimeSpan.MaxValue;
+            TimeSpan own = TimeSpan.MaxValue;
+            for (int attempt = 0; attempt < 5 && (attempt == 0 || managed >= own * 1.1); attempt++)
+            {
+                await using NpgsqlConnection withWorf = await nodeA.OpenAsync(Database, token);
+                await using NpgsqlConnection without = await nodeA.OpenAsync("bare", token);
+                (NpgsqlConnection Connection, bool Managed)[] runs = [(withWorf, true), (without, false)];
+                for (int round = 0; round < 10; round++)
+                {
+                    string[] texts = statements(next);
+                    next += 10000;
+                    foreach ((NpgsqlConnection connection, bool isManaged) in round % 2 == 0 ? runs : [.. runs.Reverse()])
+                    {
+                        Stopwatch timing = Stopwatch.StartNew();
+                        foreach (string text in texts)
+                        {
+                            await using NpgsqlCommand run = new(text, connection) { CommandTimeout = 120 };
+                            _ = await run.ExecuteNonQueryAsync(token);
+                        }
+
+                        timing.Stop();
+                        if (round >= 2 && isManaged && timing.Elapsed < managed)
+                        {
+                            managed = timing.Elapsed;
+                        }
+                        else if (round >= 2 && !isManaged && timing.Elapsed < own)
+                        {
+                            own = timing.Elapsed;
+                        }
+                    }
+                }
+            }
+
+            if (managed >= own * 1.1)
+            {
+                slow.Add($"{what} took {managed}, against {own} without worf");
+            }
+        }
+
+        Assert.IsEmpty(slow, $"the inserts, the fastest round of each, that took too long: {string.Join("; ", slow)}");
+    }
+
+    /// <summary>
+    /// A session that sends many statements that draw, each with a long text of its own, holds no more once it has
+    /// sent 600 more of them: the guard kept what it read of each statement by its text, up to 1,000 texts, so a
+    /// session that sent statements of 30 kB grew by about 120 kB for each, 70 MB for the 600. It now keeps 512k
+    /// characters of texts at most. The session's private memory, which the .NET runtime's heap is in, is read once
+    /// 600 statements have brought the heap to its size, and again after 600 more, and grows by less than 16 MB.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [TestMethod]
+    public async Task SessionsKeepNoTextOfEachStatementTheySend()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using TestNode nodeA = await StartNodeAsync("node_a", token);
+        _ = await nodeA.SafePsqlAsync(Database, """
+            CREATE SEQUENCE s1;
+            SELECT worf.enable_sequence_range('s1', participants := '{}', range_size := 100000000);
+            """, token);
+        Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT bool_and(state = 'active') FROM worf.sequence_ranges", token),
+            "node_a drawing from a block of s1");
+        await using NpgsqlConnection session = await nodeA.OpenAsync(Database, token);
+        string padding = new('x', 30000);
+        int sent = 0;
+        async Task SendAsync(int count)
+        {
+            for (int i = 0; i < count; i++, sent++)
+            {
+                await using NpgsqlCommand draw = new(string.Create(CultureInfo.InvariantCulture, $"SELECT nextval('s1'), length('{sent}-{padding}')"), session);
+                _ = await draw.ExecuteScalarAsync(token);
+            }
+        }
+
+        await SendAsync(600);
+        long before = PrivateMemory(session.ProcessID);
+        await SendAsync(600);
+        long after = PrivateMemory(session.ProcessID);
+        TestContext.WriteLine($"the session's private memory: {before} kB after 600 statements, {after} kB after 1,200");
+        Assert.IsLessThan(16L << 10, after - before, "the kB the session's private memory grew by over 600 statements of 30 kB");
+    }
+
+    /// <summary>
     /// A COPY whose rows draw from a managed sequence, through a CHECK constraint, two partitions' CHECK constraints,
     /// the WHEN condition of a trigger after the row, a column's domain, the domain a column holds rows of arrays of, or
     /// its own WHERE condition, costs what it costs over a plain sequence: once worf has found the calls, each draws as
@@ -6645,6 +6897,87 @@ public sealed partial class SequenceRangeTests
         }
 
         Assert.IsEmpty(kept, $"the sessions that held too much after 20 COPYs: {string.Join("; ", kept)}");
+    }
+
+    /// <summary>
+    /// A session that has written in every way the cost test writes, two rounds of them, holds less than 40 kB more,
+    /// once it has run 20 statements that need nothing of worf's, than a session that wrote the same in a database
+    /// without worf (3000): INSERT ... SELECT, COPY and one-row inserts in a DO block into a table whose default draws,
+    /// one with an identity column and a partitioned one, INSERT ... SELECT and COPY into one with a row trigger before
+    /// its inserts, an INSERT that gives nextval, an upsert, a MERGE and one-row inserts into a table with no default.
+    /// A server built with assertions checks all of a session's memory after every statement, so what it holds costs
+    /// every later statement: it held about 110 kB more, the conditions the guard built for the writes that check
+    /// rows and PostgreSQL's cache entries of the relations worf read, which a session now lets go once it hasn't
+    /// needed them for 16 transactions. What a session holds differs by version, so the test runs on every version.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [TestMethod]
+    [TestCategory("EveryVersion")]
+    public async Task SessionsThatWroteHoldWhatTheyWouldWithoutWorf()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using TestNode nodeA = await StartNodeAsync("node_a", token);
+        const string Tables = """
+            CREATE SEQUENCE s1;
+            CREATE FUNCTION kept() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$;
+            CREATE TABLE dt (id bigint DEFAULT nextval('s1'), v int);
+            CREATE TABLE identified (id bigint GENERATED ALWAYS AS IDENTITY, v int);
+            CREATE TABLE parted (id bigint DEFAULT nextval('s1'), v int) PARTITION BY RANGE (v);
+            CREATE TABLE parted_low PARTITION OF parted FOR VALUES FROM (MINVALUE) TO (101);
+            CREATE TABLE parted_high PARTITION OF parted FOR VALUES FROM (101) TO (MAXVALUE);
+            CREATE TABLE before (id bigint DEFAULT nextval('s1'), v int);
+            CREATE TRIGGER kept BEFORE INSERT ON before FOR EACH ROW EXECUTE FUNCTION kept();
+            CREATE TABLE keyed (id bigint DEFAULT nextval('s1') PRIMARY KEY, v int);
+            CREATE TABLE given (id bigint, v int);
+            CREATE TABLE tn (v int);
+            """;
+        _ = await nodeA.SafePsqlAsync(Database, $"""
+            {Tables}
+            SELECT worf.enable_sequence_range('s1', participants := '{"{}"}', range_size := 100000000);
+            SELECT worf.enable_sequence_range('identified_id_seq', participants := '{"{}"}', range_size := 100000000);
+            """, token);
+        _ = await nodeA.SafePsqlAsync(Database, "CREATE DATABASE bare", token);
+        _ = await nodeA.SafePsqlAsync("bare", Tables, token);
+        Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT bool_and(state = 'active') FROM worf.sequence_ranges", token),
+            "node_a drawing from a block of each sequence");
+        string file = Path.Join(nodeA.Cluster.DataDirectory, "written_rows.txt");
+        await File.WriteAllLinesAsync(file, Enumerable.Range(1, 200).Select(row => row.ToString(CultureInfo.InvariantCulture)), token);
+        string Loop(string table) => $"DO $$ BEGIN FOR i IN 1..20 LOOP INSERT INTO {table} (v) VALUES (i); END LOOP; END $$";
+        string Select(string table) => $"INSERT INTO {table} (v) SELECT g FROM generate_series(1, 200) g";
+        string Copy(string table) => $"COPY {table} (v) FROM '{file}'";
+        string[] writes =
+        [
+            Select("dt"), Copy("dt"), Loop("dt"), Select("identified"), Copy("identified"), Loop("identified"),
+            Select("parted"), Copy("parted"), Loop("parted"), Select("before"), Copy("before"),
+            "INSERT INTO given (id, v) SELECT nextval('s1'), g FROM generate_series(1, 200) g",
+            "INSERT INTO keyed (v) SELECT g FROM generate_series(1, 200) g ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+            "MERGE INTO dt t USING generate_series(1, 200) g ON false WHEN NOT MATCHED THEN INSERT (v) VALUES (g)",
+            Loop("tn"),
+        ];
+        async Task<long> HeldAsync(string database)
+        {
+            await using NpgsqlConnection writer = await nodeA.OpenAsync(database, token);
+            for (int round = 0; round < 2; round++)
+            {
+                foreach (string write in writes)
+                {
+                    await ExecuteAsync(writer, write, token);
+                    await ExecuteAsync(writer, "TRUNCATE dt, identified, parted, before, given, keyed, tn", token);
+                }
+            }
+
+            for (int i = 0; i < 20; i++)
+            {
+                await ExecuteAsync(writer, "SELECT 1", token);
+            }
+
+            await using NpgsqlCommand held = new("SELECT sum(used_bytes)::bigint FROM pg_backend_memory_contexts", writer);
+            return (long)(await held.ExecuteScalarAsync(token))!;
+        }
+
+        long with = await HeldAsync(Database);
+        long without = await HeldAsync("bare");
+        Assert.IsLessThan(40 * 1024, with - without, $"a session that wrote held {with / 1024} kB, against {without / 1024} kB in a database without worf");
     }
 
     /// <summary>
@@ -7736,6 +8069,19 @@ public sealed partial class SequenceRangeTests
 
     // The peak resident memory of a process of the server, which runs beside the test, in kB, as Linux reports it, or 0
     // elsewhere.
+    // A backend's private memory, in kB: its anonymous resident pages on Linux, its private bytes on Windows.
+    private static long PrivateMemory(int pid)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            using Process process = Process.GetProcessById(pid);
+            return process.PrivateMemorySize64 >> 10;
+        }
+
+        string line = File.ReadLines($"/proc/{pid.ToString(CultureInfo.InvariantCulture)}/status").First(line => line.StartsWith("RssAnon:", StringComparison.Ordinal));
+        return long.Parse(line["RssAnon:".Length..].Replace("kB", "", StringComparison.Ordinal).Trim(), CultureInfo.InvariantCulture);
+    }
+
     private static long PeakResident(int pid)
     {
         if (!OperatingSystem.IsLinux())

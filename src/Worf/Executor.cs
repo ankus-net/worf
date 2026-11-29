@@ -450,7 +450,6 @@ internal static unsafe partial class Executor
         if (parsetree->type == NodeTag.T_TransactionStmt && ((TransactionStmt*)parsetree)->kind == TransactionStmtKind.TRANS_STMT_PREPARE)
         {
             Worker.NotePrepared();
-            SequenceRangeGuard.RegisterPrepare();
         }
 
         // A COPY FROM's calls of nextval, in the defaults it starts before its rows, name the sequences they draw from.

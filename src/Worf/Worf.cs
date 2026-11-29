@@ -1120,6 +1120,7 @@ internal static partial class Worf
 
         // The lock stays until the transaction ends, as a query's would.
         RelationData* relation = NativeMethods.table_open(relid, (int)PgLockMode.AccessShare);
+        NoteRead(relation, 0);
         try
         {
             TupleDescData* row = relation->rd_att;
@@ -1184,6 +1185,7 @@ internal static partial class Worf
         params ReadOnlySpan<short> columns)
     {
         RelationData* relation = NativeMethods.table_open(catalog, (int)PgLockMode.AccessShare);
+        NoteRead(relation, index);
         try
         {
             return ScanRows(relation, index, keys, latest ? NativeMethods.GetActiveSnapshot() : null, columns);
@@ -1192,6 +1194,59 @@ internal static partial class Worf
         {
             NativeMethods.table_close(relation, (int)PgLockMode.AccessShare);
         }
+    }
+
+    // The relations the reads above opened in this backend, but for those PostgreSQL keeps in its cache for good, and
+    // when the last read ran: PostgreSQL's cache keeps an entry of each relation read, which every later statement of a
+    // server built with assertions checks, as it checks all of a session's memory, so a session that reads none of
+    // them for a while lets the entries go.
+    private static readonly HashSet<uint> s_readRelations = [];
+    private static long s_readAt;
+
+    // Notes a relation the reads above open, and the index a read of it goes by, as one whose cache entry the backend
+    // may let go: an index of a catalog PostgreSQL keeps for good is kept for good too.
+    private static unsafe void NoteRead(RelationData* relation, uint index)
+    {
+        s_readAt = s_transactions;
+        if (relation->rd_isnailed)
+        {
+            return;
+        }
+
+        _ = s_readRelations.Add(relation->rd_id);
+        if (index != 0)
+        {
+            _ = s_readRelations.Add(index);
+        }
+    }
+
+    // How many transactions this backend has started statements in, as the sequence range guard counts them.
+    private static long s_transactions;
+
+    /// <summary>
+    /// Counts a transaction this backend runs statements in, and lets go of PostgreSQL's cache entries of the
+    /// relations the reads above opened once none has run for a number of transactions, as an invalidation of each
+    /// would: an entry of a relation that is open is built again in place, and one that isn't is gone until a read
+    /// opens it again.
+    /// </summary>
+    /// <param name="idle">The number of transactions with no read after which the entries go.</param>
+    internal static void CountTransaction(long idle)
+    {
+        s_transactions++;
+        if (s_readRelations.Count == 0 || s_transactions - s_readAt < idle)
+        {
+            return;
+        }
+
+        foreach (uint relid in s_readRelations)
+        {
+            unsafe
+            {
+                NativeMethods.RelationCacheInvalidateEntry(relid);
+            }
+        }
+
+        s_readRelations.Clear();
     }
 
     // Reads columns, by number, of the rows of an open table that hold given object ids in given columns.
