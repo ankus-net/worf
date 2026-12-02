@@ -8619,7 +8619,9 @@ public sealed partial class SequenceRangeTests
     /// node_b, restarted with node_c down, waits for node_c in the dropping transaction until the drop of b_from_c
     /// commits, as the drop may yet roll back, whole, to a savepoint or out of a PL/pgSQL exception block, and again
     /// once it has; and once a drop commits, a session that already gave up on node_c, and one waiting for it, go on
-    /// drawing.
+    /// drawing. That drop runs before the insert that waits starts, in a transaction left open until the insert waits:
+    /// its own calls to node_c, which a macOS host lets run to their timeout, took 8 s there, and the insert gave up on
+    /// node_c after its 10 s before the drop committed.
     /// </summary>
     /// <returns>The test.</returns>
     [TestMethod]
@@ -8690,11 +8692,13 @@ public sealed partial class SequenceRangeTests
 
         await using NpgsqlConnection gaveUp = await nodeB.OpenAsync(Database, token);
         await WaitsForNodeCAsync(gaveUp, "SET statement_timeout = '30s'; INSERT INTO t (v) VALUES ('before the drop')", "the insert before the drop");
+        await using NpgsqlConnection dropping = await nodeB.OpenAsync(Database, token);
+        await ExecuteAsync(dropping, "BEGIN; SELECT worf.drop_subscription('b_from_c')", token);
         await using NpgsqlConnection waiting = await nodeB.OpenAsync(Database, token);
         Task waitingInsert = ExecuteAsync(waiting, "SET statement_timeout = '30s'; INSERT INTO t (v) VALUES ('during the drop')", token);
         await Task.Delay(TimeSpan.FromSeconds(2), token);
         Assert.IsFalse(waitingInsert.IsCompleted, "the insert waiting for node_c");
-        _ = await nodeB.SafePsqlAsync(Database, "SELECT worf.drop_subscription('b_from_c')", token);
+        await ExecuteAsync(dropping, "COMMIT", token);
         Stopwatch dropped = Stopwatch.StartNew();
         await waitingInsert;
         Assert.IsLessThan(TimeSpan.FromSeconds(5), dropped.Elapsed, "the waiting insert, once the drop committed");
