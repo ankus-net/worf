@@ -8,7 +8,8 @@ namespace Worf;
 /// backends read and write without a call into PostgreSQL: whose pool it is, the count of changes to the blocks told
 /// when it was filled, and the draws it has left. A statement takes its draw from the pool in place of the check
 /// that takes the sequence's gate and reads its position, and the pool's promise in the shared table holds the
-/// values back from every other count, as a statement's own count does.
+/// values back from every other count, as a statement's own count does. A backend may take several draws at once and
+/// draw them while the pool isn't emptied to be filled again.
 /// </summary>
 [InlineArray(Entries * EntryLongs)]
 internal struct WorfDrawPools
@@ -43,6 +44,13 @@ internal struct WorfDrawPools
     /// The word that holds the time a backend started to fill the pool, while one does, so that one fills it at a time.
     /// </summary>
     internal const int Filling = 3;
+
+    /// <summary>
+    /// The word that counts the times the pool was emptied to be filled again, or for a switch or another sequence,
+    /// which a backend that took draws from it reads before it draws one of them: the promise of a pool filled since
+    /// no longer counts them.
+    /// </summary>
+    internal const int Fills = 4;
 
     private long _word;
 }

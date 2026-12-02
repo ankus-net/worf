@@ -46,22 +46,58 @@ internal static class SequenceRangeHeard
     internal static bool Record(uint nodeId, uint via, long at)
     {
         bool direct = via == nodeId;
+        uint dboid = DatabaseId();
+        long now = Worker.GetCurrentTimestamp();
         using PgLwLockExclusiveGuard<WorfHeardTable, WorfHeard> guard = Nodes.Exclusive();
-        int slot = Find(guard, nodeId, via);
-        if (slot < 0)
+        return guard.Mutate((ref _, entries) =>
         {
-            return false;
+            int slot = Find(entries, dboid, nodeId, via, now);
+            if (slot < 0)
+            {
+                return false;
+            }
+
+            ref WorfHeard heard = ref entries[slot];
+            heard.ReportedAt = Math.Max(heard.ReportedAt, at);
+            if (direct)
+            {
+                heard.DirectAt = Math.Max(heard.DirectAt, at);
+            }
+
+            return true;
+        });
+    }
+
+    // Has a node's own entry changed where the table holds it, or can claim one for it, as Find finds it.
+    private static void Change(uint nodeId, Action<Span<WorfHeard>, int> change)
+    {
+        uint dboid = DatabaseId();
+        long now = Worker.GetCurrentTimestamp();
+        using PgLwLockExclusiveGuard<WorfHeardTable, WorfHeard> guard = Nodes.Exclusive();
+        _ = guard.Mutate((ref _, entries) =>
+        {
+            int slot = Find(entries, dboid, nodeId, nodeId, now);
+            if (slot >= 0)
+            {
+                change(entries, slot);
+            }
+
+            return slot;
+        });
+    }
+
+    // The entry of a node of a database, or -1 for none.
+    private static int Index(ReadOnlySpan<WorfHeard> entries, uint dboid, uint nodeId)
+    {
+        for (int i = 0; i < entries.Length; i++)
+        {
+            if (entries[i].Dboid == dboid && entries[i].NodeId == nodeId)
+            {
+                return i;
+            }
         }
 
-        WorfHeard heard = guard[slot];
-        heard.ReportedAt = Math.Max(heard.ReportedAt, at);
-        if (direct)
-        {
-            heard.DirectAt = Math.Max(heard.DirectAt, at);
-        }
-
-        guard[slot] = heard;
-        return true;
+        return -1;
     }
 
     /// <summary>
@@ -76,31 +112,23 @@ internal static class SequenceRangeHeard
     /// <param name="lsn">The position.</param>
     /// <param name="start">The start of the neighbor's server, as the message gave it, or zero.</param>
     internal static void RecordLsn(uint nodeId, ulong sysid, long timeline, bool call, ulong lsn, long start)
-    {
-        using PgLwLockExclusiveGuard<WorfHeardTable, WorfHeard> guard = Nodes.Exclusive();
-        int slot = Find(guard, nodeId, nodeId);
-        if (slot < 0)
+        => Change(nodeId, (entries, slot) =>
         {
-            return;
-        }
+            ref WorfHeard heard = ref entries[slot];
+            if (heard.Sysid != sysid || heard.Timeline != timeline)
+            {
+                (heard.Sysid, heard.Timeline, heard.CallLsn, heard.CallStart, heard.ReplyLsn, heard.ReplyStart) = (sysid, timeline, 0, 0, 0, 0);
+            }
 
-        WorfHeard heard = guard[slot];
-        if (heard.Sysid != sysid || heard.Timeline != timeline)
-        {
-            (heard.Sysid, heard.Timeline, heard.CallLsn, heard.CallStart, heard.ReplyLsn, heard.ReplyStart) = (sysid, timeline, 0, 0, 0, 0);
-        }
-
-        if (call)
-        {
-            (heard.CallLsn, heard.CallStart) = (lsn, start);
-        }
-        else
-        {
-            (heard.ReplyLsn, heard.ReplyStart) = (lsn, start);
-        }
-
-        guard[slot] = heard;
-    }
+            if (call)
+            {
+                (heard.CallLsn, heard.CallStart) = (lsn, start);
+            }
+            else
+            {
+                (heard.ReplyLsn, heard.ReplyStart) = (lsn, start);
+            }
+        });
 
     /// <summary>
     /// Gets the timeline of a neighbor's system that shared memory last heard it on, or zero.
@@ -112,15 +140,18 @@ internal static class SequenceRangeHeard
     {
         uint dboid = DatabaseId();
         using PgLwLockShareGuard<WorfHeardTable, WorfHeard> guard = Nodes.Share();
-        for (int i = 0; i < guard.Length; i++)
+        return guard.Read((in _, entries) =>
         {
-            if (guard[i].Dboid == dboid && guard[i].NodeId == nodeId && guard[i].Sysid == sysid)
+            foreach (ref readonly WorfHeard heard in entries)
             {
-                return guard[i].Timeline;
+                if (heard.Dboid == dboid && heard.NodeId == nodeId && heard.Sysid == sysid)
+                {
+                    return heard.Timeline;
+                }
             }
-        }
 
-        return 0;
+            return 0L;
+        });
     }
 
     /// <summary>
@@ -136,15 +167,18 @@ internal static class SequenceRangeHeard
     {
         uint dboid = DatabaseId();
         using PgLwLockShareGuard<WorfHeardTable, WorfHeard> guard = Nodes.Share();
-        for (int i = 0; i < guard.Length; i++)
+        return guard.Read((in _, entries) =>
         {
-            if (guard[i].Dboid == dboid && guard[i].NodeId == nodeId && guard[i].Sysid == sysid && guard[i].Timeline == timeline)
+            foreach (ref readonly WorfHeard heard in entries)
             {
-                return call ? (guard[i].CallLsn, guard[i].CallStart) : (guard[i].ReplyLsn, guard[i].ReplyStart);
+                if (heard.Dboid == dboid && heard.NodeId == nodeId && heard.Sysid == sysid && heard.Timeline == timeline)
+                {
+                    return call ? (heard.CallLsn, heard.CallStart) : (heard.ReplyLsn, heard.ReplyStart);
+                }
             }
-        }
 
-        return (0, 0);
+            return (0UL, 0L);
+        });
     }
 
     /// <summary>
@@ -155,18 +189,21 @@ internal static class SequenceRangeHeard
     /// was last at, and a neighbor's relayed reports claim no more than their share.
     /// </summary>
     /// <returns>The entry, or -1 when the table has no room.</returns>
-    private static int Find(PgLwLockExclusiveGuard<WorfHeardTable, WorfHeard> guard, uint nodeId, uint via)
+    /// <remarks>It reads the entries in place, as the guard's callback gives them: a copy of each, as the guard's
+    /// indexer makes it, checked each time, cost a take-in of a message that relays 2,000 nodes' reports 0.8 s on a
+    /// server built with assertions.</remarks>
+    private static int Find(Span<WorfHeard> entries, uint dboid, uint nodeId, uint via, long now)
     {
-        uint dboid = DatabaseId();
         int relayed = 0;
-        for (int i = 0; i < guard.Length; i++)
+        for (int i = 0; i < entries.Length; i++)
         {
-            if (guard[i].Dboid == dboid && guard[i].NodeId == nodeId)
+            ref readonly WorfHeard entry = ref entries[i];
+            if (entry.Dboid == dboid && entry.NodeId == nodeId)
             {
                 return i;
             }
 
-            if (guard[i].Dboid == dboid && guard[i].DirectAt == 0 && guard[i].Via == via)
+            if (entry.Dboid == dboid && entry.DirectAt == 0 && entry.Via == via)
             {
                 relayed++;
             }
@@ -178,12 +215,12 @@ internal static class SequenceRangeHeard
             return -1;
         }
 
-        long forgotten = Worker.GetCurrentTimestamp() - KeepFor;
+        long forgotten = now - KeepFor;
         int slot = -1;
-        for (int i = 0; i < guard.Length && (slot < 0 || guard[slot].Dboid != 0); i++)
+        for (int i = 0; i < entries.Length && (slot < 0 || entries[slot].Dboid != 0); i++)
         {
-            long heard = Math.Max(guard[i].ReportedAt, guard[i].DirectAt);
-            if (guard[i].Dboid == 0 || (heard < forgotten && (slot < 0 || heard < Math.Max(guard[slot].ReportedAt, guard[slot].DirectAt))))
+            long heard = Math.Max(entries[i].ReportedAt, entries[i].DirectAt);
+            if (entries[i].Dboid == 0 || (heard < forgotten && (slot < 0 || heard < Math.Max(entries[slot].ReportedAt, entries[slot].DirectAt))))
             {
                 slot = i;
             }
@@ -191,9 +228,9 @@ internal static class SequenceRangeHeard
 
         if (direct && slot < 0)
         {
-            for (int i = 0; i < guard.Length; i++)
+            for (int i = 0; i < entries.Length; i++)
             {
-                if (guard[i].DirectAt == 0 && (slot < 0 || guard[i].ReportedAt < guard[slot].ReportedAt))
+                if (entries[i].DirectAt == 0 && (slot < 0 || entries[i].ReportedAt < entries[slot].ReportedAt))
                 {
                     slot = i;
                 }
@@ -202,7 +239,7 @@ internal static class SequenceRangeHeard
 
         if (slot >= 0)
         {
-            guard[slot] = new WorfHeard { Dboid = dboid, NodeId = nodeId, Via = direct ? 0 : via };
+            entries[slot] = new WorfHeard { Dboid = dboid, NodeId = nodeId, Via = direct ? 0 : via };
         }
 
         return slot;
@@ -297,22 +334,18 @@ internal static class SequenceRangeHeard
     /// the node.</returns>
     internal static int CountNotice(uint nodeId, long now)
     {
-        using PgLwLockExclusiveGuard<WorfHeardTable, WorfHeard> guard = Nodes.Exclusive();
-        int slot = Find(guard, nodeId, nodeId);
-        if (slot < 0)
+        int before = -1;
+        Change(nodeId, (entries, slot) =>
         {
-            return -1;
-        }
+            ref WorfHeard heard = ref entries[slot];
+            if (now - heard.NoticeMinute >= 60_000_000L)
+            {
+                (heard.NoticeMinute, heard.Notices) = (now, 0);
+            }
 
-        WorfHeard heard = guard[slot];
-        if (now - heard.NoticeMinute >= 60_000_000L)
-        {
-            (heard.NoticeMinute, heard.Notices) = (now, 0);
-        }
-
-        int before = heard.Notices;
-        heard.Notices++;
-        guard[slot] = heard;
+            before = heard.Notices;
+            heard.Notices++;
+        });
         return before;
     }
 
@@ -325,15 +358,7 @@ internal static class SequenceRangeHeard
     {
         uint dboid = DatabaseId();
         using PgLwLockShareGuard<WorfHeardTable, WorfHeard> guard = Nodes.Share();
-        for (int i = 0; i < guard.Length; i++)
-        {
-            if (guard[i].Dboid == dboid && guard[i].NodeId == nodeId)
-            {
-                return guard[i].ResumeAt;
-            }
-        }
-
-        return 0;
+        return guard.Read((in _, entries) => Index(entries, dboid, nodeId) is int i and >= 0 ? entries[i].ResumeAt : 0);
     }
 
     /// <summary>
@@ -341,17 +366,7 @@ internal static class SequenceRangeHeard
     /// </summary>
     /// <param name="nodeId">The node.</param>
     /// <param name="position">The position.</param>
-    internal static void RecordResumeAt(uint nodeId, int position)
-    {
-        using PgLwLockExclusiveGuard<WorfHeardTable, WorfHeard> guard = Nodes.Exclusive();
-        int slot = Find(guard, nodeId, nodeId);
-        if (slot >= 0)
-        {
-            WorfHeard heard = guard[slot];
-            heard.ResumeAt = position;
-            guard[slot] = heard;
-        }
-    }
+    internal static void RecordResumeAt(uint nodeId, int position) => Change(nodeId, (entries, slot) => entries[slot].ResumeAt = position);
 
     /// <summary>
     /// Notes that a statement waits for this server to hear from a node, its grantor, since it started, which makes the
@@ -360,14 +375,8 @@ internal static class SequenceRangeHeard
     /// <param name="nodeId">The node.</param>
     internal static void Want(uint nodeId)
     {
-        using PgLwLockExclusiveGuard<WorfHeardTable, WorfHeard> guard = Nodes.Exclusive();
-        int slot = Find(guard, nodeId, nodeId);
-        if (slot >= 0)
-        {
-            WorfHeard heard = guard[slot];
-            heard.WantedAt = Worker.GetCurrentTimestamp();
-            guard[slot] = heard;
-        }
+        long now = Worker.GetCurrentTimestamp();
+        Change(nodeId, (entries, slot) => entries[slot].WantedAt = now);
     }
 
     /// <summary>
@@ -375,17 +384,7 @@ internal static class SequenceRangeHeard
     /// </summary>
     /// <param name="nodeId">The node.</param>
     /// <param name="at">When.</param>
-    internal static void NoteComplete(uint nodeId, long at)
-    {
-        using PgLwLockExclusiveGuard<WorfHeardTable, WorfHeard> guard = Nodes.Exclusive();
-        int slot = Find(guard, nodeId, nodeId);
-        if (slot >= 0)
-        {
-            WorfHeard heard = guard[slot];
-            heard.CompleteAt = Math.Max(heard.CompleteAt, at);
-            guard[slot] = heard;
-        }
-    }
+    internal static void NoteComplete(uint nodeId, long at) => Change(nodeId, (entries, slot) => entries[slot].CompleteAt = Math.Max(entries[slot].CompleteAt, at));
 
     /// <summary>
     /// Gets the nodes of this database a message of whose this server took in whole since a time, in order.
@@ -396,15 +395,19 @@ internal static class SequenceRangeHeard
     {
         uint dboid = DatabaseId();
         using PgLwLockShareGuard<WorfHeardTable, WorfHeard> guard = Nodes.Share();
-        List<long> complete = [];
-        for (int i = 0; i < guard.Length; i++)
+        List<long> complete = guard.Read((in _, entries) =>
         {
-            if (guard[i].Dboid == dboid && guard[i].NodeId != 0 && guard[i].CompleteAt >= since)
+            List<long> nodes = [];
+            foreach (ref readonly WorfHeard heard in entries)
             {
-                complete.Add(guard[i].NodeId);
+                if (heard.Dboid == dboid && heard.NodeId != 0 && heard.CompleteAt >= since)
+                {
+                    nodes.Add(heard.NodeId);
+                }
             }
-        }
 
+            return nodes;
+        });
         complete.Sort();
         return [.. complete];
     }
@@ -415,14 +418,8 @@ internal static class SequenceRangeHeard
     /// <param name="nodeId">The node.</param>
     internal static void CallFor(uint nodeId)
     {
-        using PgLwLockExclusiveGuard<WorfHeardTable, WorfHeard> guard = Nodes.Exclusive();
-        int slot = Find(guard, nodeId, nodeId);
-        if (slot >= 0)
-        {
-            WorfHeard heard = guard[slot];
-            heard.CallForAt = Worker.GetCurrentTimestamp();
-            guard[slot] = heard;
-        }
+        long now = Worker.GetCurrentTimestamp();
+        Change(nodeId, (entries, slot) => entries[slot].CallForAt = now);
     }
 
     /// <summary>
@@ -435,15 +432,7 @@ internal static class SequenceRangeHeard
     {
         uint dboid = DatabaseId();
         using PgLwLockShareGuard<WorfHeardTable, WorfHeard> guard = Nodes.Share();
-        for (int i = 0; i < guard.Length; i++)
-        {
-            if (guard[i].Dboid == dboid && guard[i].NodeId == nodeId)
-            {
-                return guard[i].CallForAt >= since;
-            }
-        }
-
-        return false;
+        return guard.Read((in _, entries) => Index(entries, dboid, nodeId) is int i and >= 0 && entries[i].CallForAt >= since);
     }
 
     /// <summary>
@@ -458,15 +447,7 @@ internal static class SequenceRangeHeard
     {
         uint dboid = DatabaseId();
         using PgLwLockShareGuard<WorfHeardTable, WorfHeard> guard = Nodes.Share();
-        for (int i = 0; i < guard.Length; i++)
-        {
-            if (guard[i].Dboid == dboid && guard[i].NodeId == nodeId)
-            {
-                return guard[i].WantedAt >= since;
-            }
-        }
-
-        return false;
+        return guard.Read((in _, entries) => Index(entries, dboid, nodeId) is int i and >= 0 && entries[i].WantedAt >= since);
     }
 
     /// <summary>
@@ -478,15 +459,7 @@ internal static class SequenceRangeHeard
     {
         uint dboid = DatabaseId();
         using PgLwLockShareGuard<WorfHeardTable, WorfHeard> guard = Nodes.Share();
-        for (int i = 0; i < guard.Length; i++)
-        {
-            if (guard[i].Dboid == dboid && guard[i].NodeId == nodeId)
-            {
-                return true;
-            }
-        }
-
-        return false;
+        return guard.Read((in _, entries) => Index(entries, dboid, nodeId) >= 0);
     }
 
     /// <summary>
@@ -509,15 +482,9 @@ internal static class SequenceRangeHeard
         uint dboid = DatabaseId();
         long at = recorded.MicrosecondsSinceEpoch;
         using PgLwLockShareGuard<WorfHeardTable, WorfHeard> guard = Nodes.Share();
-        for (int i = 0; i < guard.Length; i++)
-        {
-            if (guard[i].Dboid == dboid && guard[i].NodeId == node)
-            {
-                return new PgTimestampTz(Math.Max(at, direct ? guard[i].DirectAt : guard[i].ReportedAt));
-            }
-        }
-
-        return new PgTimestampTz(assumeHeard ? Math.Max(at, guard.Header.Since) : at);
+        return new PgTimestampTz(guard.Read((in header, entries) => Index(entries, dboid, node) is int i and >= 0
+            ? Math.Max(at, direct ? entries[i].DirectAt : entries[i].ReportedAt)
+            : assumeHeard ? Math.Max(at, header.Since) : at));
     }
 
     /// <summary>
@@ -541,14 +508,15 @@ internal static class SequenceRangeHeard
         uint dboid = DatabaseId();
         long now = Worker.GetCurrentTimestamp();
         using PgLwLockExclusiveGuard<WorfHeardTable, WorfHeard> guard = Nodes.Exclusive();
-        for (int i = 0; i < guard.Length; i++)
+        return guard.Mutate((ref _, entries) =>
         {
-            if (guard[i].Dboid != dboid || guard[i].NodeId != nodeId)
+            int i = Index(entries, dboid, nodeId);
+            if (i < 0)
             {
-                continue;
+                return now;
             }
 
-            WorfHeard heard = guard[i];
+            ref WorfHeard heard = ref entries[i];
             long? window;
             if (lift)
             {
@@ -559,11 +527,8 @@ internal static class SequenceRangeHeard
                 (window, heard.ResetAt, heard.ResetEvery) = ResetWindow(heard.ResetAt, heard.ResetEvery, now);
             }
 
-            guard[i] = heard;
             return window;
-        }
-
-        return now;
+        });
     }
 
     /// <summary>

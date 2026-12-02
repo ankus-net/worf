@@ -29,6 +29,32 @@ internal struct WorfDrawBracket
     public long Epoch;
 
     /// <summary>
+    /// The draws taken at once from the sequence's shared pool that are left to draw.
+    /// </summary>
+    public long Pooled;
+
+    /// <summary>
+    /// The pool they were taken from.
+    /// </summary>
+    public nint Pool;
+
+    /// <summary>
+    /// How often the pool had been emptied to be filled again when they were taken, which it must still read for one
+    /// of them to be drawn.
+    /// </summary>
+    public long PoolFills;
+
+    /// <summary>
+    /// The count of changes to the blocks this backend had read when they were taken.
+    /// </summary>
+    public long PoolChanges;
+
+    /// <summary>
+    /// The most draws the bracket takes from the pool next time.
+    /// </summary>
+    public long PoolTake;
+
+    /// <summary>
     /// The sequence the draw draws from.
     /// </summary>
     public uint Seqoid;

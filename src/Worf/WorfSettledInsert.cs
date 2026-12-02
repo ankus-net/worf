@@ -1,10 +1,10 @@
 namespace Worf;
 
 /// <summary>
-/// What the sequence range guard keeps of an INSERT of one row whose guarded columns take their defaults, once it has
-/// run in full: where the plan draws, and what the plan and the session looked like then. The statement's next runs,
-/// as each turn of a loop makes one, go by it while nothing it rests on has changed, in place of reading the plan,
-/// the table and the calls again.
+/// What the sequence range guard keeps of an INSERT of one row whose guarded columns take their defaults, or of a
+/// SELECT, once it has run in full: where the plan draws, and what the plan and the session looked like then. The
+/// statement's next runs, as each turn of a loop makes one, go by it while nothing it rests on has changed, in place of
+/// reading the plan, the table and the calls again.
 /// </summary>
 internal sealed class WorfSettledInsert
 {
@@ -34,6 +34,12 @@ internal sealed class WorfSettledInsert
     /// statement whose values differ but whose plan has that shape goes by too, or null.
     /// </summary>
     internal long[]? Shape { get; init; }
+
+    /// <summary>
+    /// Gets the kinds of the plan's nodes, the top one first and each node's below it after it, which a plan made anew
+    /// for the same text must have for the statement to go by what was kept, as its statistics may change it.
+    /// </summary>
+    internal required long[] Nodes { get; init; }
 
     /// <summary>
     /// Gets how often a table, a type, a function or a schema had changed, and the blocks, as the statement ran.
