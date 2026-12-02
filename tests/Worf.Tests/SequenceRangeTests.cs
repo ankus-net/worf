@@ -1643,12 +1643,14 @@ public sealed partial class SequenceRangeTests
     }
 
     /// <summary>
-    /// A call that relays reports of 1,100 nodes, more than node_b keeps, takes less than a fifth of a second of node_b's
-    /// CPU to take in, and so does the call after it (2903). It took 0.8 s on 17 built with assertions, a third of it
-    /// in the kernel, and longer on a loaded host, where an exchange call ran out of its 5 s: node_b looked each relayed
-    /// node up in the shared table of nodes heard from, which keeps 1,024, through a copy of each entry the table's
-    /// guard made and checked with a call into the kernel, several for each entry. The lookups now read the entries in
-    /// place. CPU time, as log_statement_stats gives it, doesn't count what a loaded host makes the call wait for.
+    /// A call that relays reports of 1,100 nodes, more than node_b keeps, takes less than 25 times the CPU of node_b's
+    /// that the same call relaying none takes, about 10 times, and so does the call after it (2903). It took 65 times,
+    /// 0.9 s, on 15 and 17 built with assertions, a third of it in the kernel, and longer on a loaded host, where an
+    /// exchange call ran out of its 5 s: node_b looked each relayed node up in the shared table of nodes heard from,
+    /// which keeps 1,024, through a copy of each entry the table's guard made and checked with a call into the kernel,
+    /// several for each entry. The lookups now read the entries in place. CPU time, as log_statement_stats gives it,
+    /// doesn't count what a loaded host makes the call wait for, and the call that relays none, which runs the same SQL
+    /// but for the reports, measures what the host makes that SQL cost.
     /// </summary>
     /// <returns>The test.</returns>
     [TestMethod]
@@ -1684,16 +1686,27 @@ public sealed partial class SequenceRangeTests
                     "reset": null, "reset_done": null, "held_complete": false, "held": [], "requests": [], "reports": [{{madeUp}}], "grants": [], "acks": []}]}
             """;
 
-        // Each call runs in a session of its own, after a call that relays no reports, so that the session's first
-        // call, which reads worf's tables and functions, isn't counted.
+        // Each call runs in a session of its own, after two that relay no reports, the first so that the session's
+        // first call, which reads worf's tables and functions, isn't counted, and the second to measure against: the
+        // relays cost what node_b's SQL for each costs, which a slower host makes slower too, and nothing more.
+        string bare = flood.Replace(madeUp, "", StringComparison.Ordinal);
         foreach (string which in new[] { "the first call", "the call after it" })
         {
             await using NpgsqlConnection calling = await nodeB.OpenAsync(Database, token);
-            await ExecuteAsync(calling, $"SET SESSION AUTHORIZATION {SuperUser}; SELECT worf.sequence_range_exchange('{flood.Replace(madeUp, "", StringComparison.Ordinal)}')", token);
-            int logged = nodeB.ReadLog().Length;
-            await ExecuteAsync(calling, $"SET log_statement_stats = on; SELECT worf.sequence_range_exchange('{flood}'); SET log_statement_stats = off", token);
-            TimeSpan cpu = await StatementsCpuAsync(nodeB, logged, calling.ProcessID, "SET log_statement_stats = off", token);
-            Assert.IsLessThan(TimeSpan.FromSeconds(0.2), cpu, $"node_b's CPU for {which}");
+            await ExecuteAsync(calling, $"SET SESSION AUTHORIZATION {SuperUser}; SELECT worf.sequence_range_exchange('{bare}')", token);
+            async Task<TimeSpan> CpuAsync(string message)
+            {
+                int logged = nodeB.ReadLog().Length;
+                await ExecuteAsync(calling, $"SET log_statement_stats = on; SELECT worf.sequence_range_exchange('{message}'); SET log_statement_stats = off", token);
+                return await StatementsCpuAsync(nodeB, logged, calling.ProcessID, "SET log_statement_stats = off", token);
+            }
+
+            TimeSpan alone = await CpuAsync(bare);
+            TimeSpan relaying = await CpuAsync(flood);
+            TestContext.WriteLine($"{which}: {relaying.TotalMilliseconds:F0} ms of CPU relaying 1,100 nodes, {alone.TotalMilliseconds:F0} ms relaying none");
+            // Windows counts a process's CPU time in ticks of 15.6 ms, so a call shorter than that may count none.
+            TimeSpan measure = alone > TimeSpan.FromMilliseconds(20) ? alone : TimeSpan.FromMilliseconds(20);
+            Assert.IsLessThan(measure * 25, relaying, $"node_b's CPU for {which}, against {alone} for a call that relays no nodes");
         }
 
         Assert.AreNotEqual("0", await nodeB.SafePsqlAsync(Database,
