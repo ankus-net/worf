@@ -1895,13 +1895,15 @@ public sealed partial class SequenceRangeTests
         await SubscribeAsync(nodeB, "b_from_c", nodeC, token);
         await SubscribeAsync(nodeC, "c_from_b", nodeB, token);
 
+        // The lines that report a deadlock or a statement timeout are given whole, with the lines of their entries
+        // after them, the call's own phase among them, so that a failure says what timed out (2903).
         int[] logpositions = [.. nodes.Select(node => node.ReadLog().Length)];
         await Task.WhenAll(nodes.Select(node => InsertAsync(node, 400, token)));
         for (int i = 0; i < nodes.Length; i++)
         {
             string log = nodes[i].ReadLog()[logpositions[i]..];
-            Assert.DoesNotContain("deadlock detected", log, nodes[i].Name);
-            Assert.DoesNotContain("statement timeout", log, nodes[i].Name);
+            Assert.AreEqual("", string.Join("\n", LoggedEntries(log, "deadlock detected", "statement timeout")),
+                $"{nodes[i].Name}'s log of the window where the nodes subscribe to one another and write at once");
         }
 
         await AssertNoSharedValuesAsync(nodes, token);
@@ -4720,6 +4722,56 @@ public sealed partial class SequenceRangeTests
     }
 
     /// <summary>
+    /// An INSERT of a few rows that draw, sent again with the same text, is kept, as a one-row one is, so that the guard
+    /// doesn't check it as it starts each time, which cost INSERTs of two rows 1.1 times as long as over a plain sequence
+    /// (3303): of 60 runs of each, node_a logs keeping an INSERT of two rows that draw, one of two rows whose default
+    /// draws, one of a two-row VALUES list and a one-row INSERT once each, or a few times at most. Each runs in a session
+    /// of its own, as a session keeps a statement whose plan has the shape of one it kept as that one, and without JIT,
+    /// as a statement PostgreSQL compiles isn't kept.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [TestMethod]
+    public async Task InsertsOfAFewRowsThatDrawAreKept()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using TestNode nodeA = await StartNodeAsync("node_a", token, "log_min_messages = debug1");
+        _ = await nodeA.SafePsqlAsync(Database, """
+            CREATE SEQUENCE s1; CREATE TABLE dt (id bigint DEFAULT nextval('s1'), v int);
+            SELECT worf.enable_sequence_range('s1', participants := '{}', range_size := 100000);
+            """, token);
+        Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT state = 'active' FROM worf.sequence_ranges WHERE sequence = 's1'::regclass", token),
+            "node_a drawing from a block of s1");
+        (string What, string Statement)[] forms =
+        [
+            ("a one-row INSERT whose default draws", "INSERT INTO dt (v) VALUES (1)"),
+            ("an INSERT of two rows that draw", "INSERT INTO dt (id, v) SELECT nextval('s1'), 7 FROM generate_series(1, 2)"),
+            ("an INSERT of two rows whose default draws", "INSERT INTO dt (v) SELECT 7 FROM generate_series(1, 2)"),
+            ("an INSERT of a two-row VALUES list whose default draws", "INSERT INTO dt (v) VALUES (7), (8)"),
+        ];
+        List<string> unkept = [];
+        foreach ((string what, string statement) in forms)
+        {
+            await using NpgsqlConnection drawing = await nodeA.OpenAsync(Database, token);
+            await ExecuteAsync(drawing, "SET jit = off", token);
+            int logpos = nodeA.ReadLog().Length;
+            await using NpgsqlCommand insert = new(statement, drawing);
+            for (int i = 0; i < 60; i++)
+            {
+                _ = await insert.ExecuteNonQueryAsync(token);
+            }
+
+            int kept = nodeA.ReadLog()[logpos..].Split('\n').Count(line => line.Contains($"[{drawing.ProcessID}]", StringComparison.Ordinal) &&
+                line.Contains("kept a statement's draws to run it again", StringComparison.Ordinal));
+            if (kept is < 1 or > 5)
+            {
+                unkept.Add($"{what}, kept {kept} times");
+            }
+        }
+
+        Assert.IsEmpty(unkept, $"the INSERTs not kept once in 60 runs: {string.Join("; ", unkept)}");
+    }
+
+    /// <summary>
     /// A node cut off from the allocator takes blocks from its reserve that fit in it: a smallserial's reserve, which
     /// holds fewer values than its largest block, still gives node_b blocks while node_a is down (2151).
     /// </summary>
@@ -4947,6 +4999,61 @@ public sealed partial class SequenceRangeTests
                 $"SELECT count(*) FROM t WHERE v = 'r{round}' AND id NOT BETWEEN {block[0]} AND {block[1]}", token),
                 $"round {round}'s rows outside its reserved block [{block[0]}, {block[1]}]");
         }
+    }
+
+    /// <summary>
+    /// A load beside another that pauses near its end stays in the block reserved for both: a statement's count of the
+    /// draws it may take before it checks again is no more than the rows its plan still expects, and from a reserved
+    /// block a backend tells the shared table of its draws every few, so the counts hold back nothing the statements
+    /// won't draw. A statement's count grew to a share of the block's values however few rows it had left, and draws
+    /// stayed counted until an eighth of the count was drawn, so a session that came to the end of the block reserved
+    /// for four found it short with 1,264 of its values left, 1,262 of them counted, waited for a switch off it, and the
+    /// load's last 1,265 rows went to other blocks. Here the first load pauses at its 2,400th of 2,500 rows, which it
+    /// counted thousands for, while the second inserts the other 7,500.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [TestMethod]
+    public async Task LoadsBesideOneNearItsEndStayInTheirReservedBlock()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using TestNode nodeA = await StartNodeAsync("node_a", token);
+        _ = await nodeA.SafePsqlAsync(Database, """
+            CREATE TABLE t (id bigserial PRIMARY KEY, v text);
+            CREATE FUNCTION paused() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.v = 'pause' THEN
+                    PERFORM pg_advisory_lock(42);
+                    PERFORM pg_advisory_unlock(42);
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER paused BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION paused();
+            SELECT worf.enable_sequence_range('t_id_seq', participants := '{}', range_size := 1000, max_range_size := 1000);
+            """, token);
+        Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT state = 'active' FROM worf.sequence_ranges", token), "node_a drawing");
+        _ = await nodeA.SafePsqlAsync(Database, "SELECT worf.reserve_sequence_range('t_id_seq', 10000)", token);
+        string[] block = (await nodeA.SafePsqlAsync(Database, "SELECT active_lo, active_hi FROM worf.sequence_ranges", token)).Split('|');
+        await using NpgsqlConnection holder = await nodeA.OpenAsync(Database, token);
+        await ExecuteAsync(holder, "SELECT pg_advisory_lock(42)", token);
+        Task<string> first = nodeA.SafePsqlAsync(Database,
+            "INSERT INTO t (v) SELECT CASE WHEN g = 2400 THEN 'pause' ELSE 'first' END FROM generate_series(1, 2500) g", token);
+        Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database,
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND objid = 42 AND NOT granted)", token), "the first load paused");
+        Exception? second = null;
+        try
+        {
+            _ = await nodeA.SafePsqlAsync(Database, "SET statement_timeout = '30s'; INSERT INTO t (v) SELECT 'second' FROM generate_series(1, 7500)", token);
+        }
+        catch (PostgresException failure)
+        {
+            second = failure;
+        }
+
+        await ExecuteAsync(holder, "SELECT pg_advisory_unlock(42)", token);
+        _ = await first;
+        Assert.IsNull(second, $"the second load beside the paused one: {second?.Message}");
+        Assert.AreEqual("0", await nodeA.SafePsqlAsync(Database, $"SELECT count(*) FROM t WHERE id NOT BETWEEN {block[0]} AND {block[1]}", token),
+            $"the loads' rows outside their reserved block [{block[0]}, {block[1]}]");
     }
 
     /// <summary>
@@ -5240,19 +5347,20 @@ public sealed partial class SequenceRangeTests
     }
 
     /// <summary>
-    /// A PL/pgSQL loop that draws from a managed sequence at every turn takes less than twice as long as one that draws
-    /// from a plain sequence, which runs without a call into worf (2301, 2501), and so does one that also adds at every
-    /// turn, a statement that draws nothing (2500), and one whose call names its sequence, managed or plain, with a
-    /// variable (2601). So does a statement that draws at each of its rows, an aggregate over 100,000 rows, which
-    /// took 7.8 times as long, and one that PostgreSQL marks for JIT, whether the server has a JIT provider and
-    /// compiles it or has none, and one whose call sits in a join's condition, a nested loop's, or a window
-    /// function's argument, which took 9 to 19 times as long (2700), or in a CHECK constraint of the table it
-    /// inserts 20,000 rows into, which took 10 times as long, or in the 5,000 rows of a VALUES list, which took 2.3
-    /// times as long. worf counts each draw within PostgreSQL's own
-    /// call of nextval, where it took a call into worf at every statement, at every call that a variable named, or
-    /// before each row. Loops of 100,000
-    /// turns alternate, each in a transaction of its own, the first two of each warm up, and each one's fastest 8 of
-    /// the 12 that follow count. The test runs alone, as other tests' load hides the difference.
+    /// A PL/pgSQL loop that draws from a managed sequence at every turn into a variable takes less than 1.1 times as
+    /// long as one that draws from a plain sequence, where it took 1.3 times as long (3301), as each draw counted
+    /// itself in a call into worf. Other loops take less than twice as long as the plain one, which runs without a
+    /// call into worf (2301, 2501): one that also adds at every turn, a statement that draws nothing (2500), and one
+    /// whose call names its sequence, managed or plain, with a variable (2601). So does a statement that draws at each
+    /// of its rows, an aggregate over 100,000 rows, which took 7.8 times as long, and one that PostgreSQL marks for
+    /// JIT, whether the server has a JIT provider and compiles it or has none, and one whose call sits in a join's
+    /// condition, a nested loop's, or a window function's argument, which took 9 to 19 times as long (2700), or in a
+    /// CHECK constraint of the table it inserts 20,000 rows into, which took 10 times as long, or in the 5,000 rows of
+    /// a VALUES list, which took 2.3 times as long. worf counts each draw within PostgreSQL's own call of nextval,
+    /// where it took a call into worf at every statement, at every call that a variable named, or before each row.
+    /// Loops of 100,000 turns alternate, each in a transaction of its own, the first two of each warm up, and each
+    /// one's fastest 8 of the 12 that follow count, or, for the loop that assigns its draws, the median of the 12, each
+    /// against the plain loop's beside it. The test runs alone, as other tests' load hides the difference.
     /// </summary>
     /// <returns>The test.</returns>
     [TestMethod]
@@ -5261,7 +5369,7 @@ public sealed partial class SequenceRangeTests
     {
         CancellationToken token = TestContext.CancellationToken;
         await using TestNode nodeA = await StartNodeAsync("node_a", token);
-        Dictionary<string, TimeSpan> took = await TimeLoopsAsync(nodeA,
+        (Dictionary<string, TimeSpan> took, Dictionary<string, List<TimeSpan>> each) = await TimeLoopsAsync(nodeA,
         [
             ("managed", false, "FOR i IN 1..100000 LOOP x := nextval('s1'); END LOOP"),
             ("plain", false, "FOR i IN 1..100000 LOOP x := nextval('plain_s'); END LOOP"),
@@ -5276,8 +5384,10 @@ public sealed partial class SequenceRangeTests
             .. s_places.Select(static place => ($"managed in {place.Place}", false, string.Format(CultureInfo.InvariantCulture, place.Statement, "s1"))),
             .. s_places.Select(static place => ($"plain in {place.Place}", false, string.Format(CultureInfo.InvariantCulture, place.Statement, "plain_s"))),
         ], token);
-        Assert.IsLessThan(took["plain"] * 2, took["managed"],
-            $"the fastest 8 of 12 loops of 100,000 draws from a managed sequence, against {took["plain"]} from a plain one");
+        TestContext.WriteLine(string.Join("; ", took.Select(loop => $"{loop.Key}: {loop.Value.TotalMilliseconds:F1} ms")));
+        double paired = Median([.. each["managed"].Zip(each["plain"], static (managed, plain) => managed.TotalMilliseconds / plain.TotalMilliseconds)]);
+        Assert.IsLessThan(1.1, paired,
+            $"the median of 12 loops of 100,000 draws from a managed sequence, each against the plain one's beside it, whose fastest 8 took {took["managed"]}, against {took["plain"]}");
         Assert.IsLessThan(took["plain, adding"] * 2, took["managed, adding"],
             $"the fastest 8 of 12 loops of 100,000 draws from a managed sequence, each with an addition, against {took["plain, adding"]} from a plain one");
         string[] named = ["managed, named by a variable", "plain, named by a variable"];
@@ -5905,9 +6015,10 @@ public sealed partial class SequenceRangeTests
     /// worf's drop again, and read the transaction's level and PostgreSQL's globals through calls that Ankus readies for
     /// an error, 2,400 instructions more than plain, now 670. The single-row inserts take less than 1.3 times as long
     /// over the plain sequence as in a database without worf.
-    /// Each form's fastest run of eight counts, a form measured again, four times at most, before it counts as slow,
-    /// and the test runs alone, as other tests' load hides the difference. What the guard does to a statement differs
-    /// by version, so the test runs on every version.
+    /// The median of each form's eight runs, each against the other side's beside it, counts, a form measured again,
+    /// four times at most, before it counts as slow, the test's threads stay on one processor as it measures, as
+    /// OneProcessor says, and the test runs alone, as other tests' load hides the difference. What the guard does to a
+    /// statement differs by version, so the test runs on every version.
     /// </summary>
     /// <returns>The test.</returns>
     [TestMethod]
@@ -5964,6 +6075,7 @@ public sealed partial class SequenceRangeTests
         await using NpgsqlConnection with = await nodeA.OpenAsync(Database, token);
         await using NpgsqlConnection without = await nodeA.OpenAsync("bare", token);
         List<string> slow = [];
+        await using OneProcessor pinned = await OneProcessor.PinAsync(token);
         foreach ((string what, string statement, string column, string into) in forms)
         {
             // What worf reads of a table once, after each change to it, as the TRUNCATE before each run, weighs on a
@@ -5974,11 +6086,14 @@ public sealed partial class SequenceRangeTests
                 ? [(with, $"{column}_s1", "managed"), (with, $"{column}_plain_s", "plain"), (without, $"{column}_plain_s", "bare")]
                 : [(with, $"{column}_s1", "managed"), (with, $"{column}_plain_s", "plain")];
             Dictionary<string, TimeSpan> fastest = runs.ToDictionary(run => run.Name, _ => TimeSpan.MaxValue);
-            for (int attempt = 0; attempt < 5 && (attempt == 0 || fastest["managed"] >= fastest["plain"] * 1.1 ||
-                (single && fastest["plain"] >= fastest["bare"] * 1.3)); attempt++)
+            List<double> managedPairs = [];
+            List<double> plainPairs = [];
+            bool Slow() => Median(managedPairs) >= 1.1 || (single && Median(plainPairs) >= 1.3);
+            for (int attempt = 0; attempt < 5 && (attempt == 0 || Slow()); attempt++)
             {
                 for (int i = 0; i < 10; i++)
                 {
+                    Dictionary<string, TimeSpan> took = [];
                     foreach ((NpgsqlConnection connection, string table, string name) in i % 2 == 0 ? runs : [.. runs.Reverse()])
                     {
                         await using (NpgsqlCommand run = new(statement.Replace("{0}", table, StringComparison.Ordinal), connection) { CommandTimeout = 120 })
@@ -5986,6 +6101,7 @@ public sealed partial class SequenceRangeTests
                             Stopwatch timing = Stopwatch.StartNew();
                             _ = await run.ExecuteNonQueryAsync(token);
                             timing.Stop();
+                            took[name] = timing.Elapsed;
                             if (i >= 2 && timing.Elapsed < fastest[name])
                             {
                                 fastest[name] = timing.Elapsed;
@@ -5994,22 +6110,34 @@ public sealed partial class SequenceRangeTests
 
                         await ExecuteAsync(connection, $"TRUNCATE {table}", token);
                     }
+
+                    if (i >= 2)
+                    {
+                        managedPairs.Add(took["managed"].TotalMilliseconds / took["plain"].TotalMilliseconds);
+                        if (single)
+                        {
+                            plainPairs.Add(took["plain"].TotalMilliseconds / took["bare"].TotalMilliseconds);
+                        }
+                    }
                 }
             }
 
-            TestContext.WriteLine($"{what} into {into}: {string.Join(", ", fastest.Select(run => $"{run.Key} {run.Value.TotalMilliseconds:F3} ms"))}");
-            if (fastest["managed"] >= fastest["plain"] * 1.1)
+            TestContext.WriteLine($"{what} into {into}: {string.Join(", ", fastest.Select(run => $"{run.Key} {run.Value.TotalMilliseconds:F3} ms"))}, " +
+                $"median of the paired runs {Median(managedPairs):F3}" + (single ? $", plain against bare {Median(plainPairs):F3}" : ""));
+            if (Median(managedPairs) >= 1.1)
             {
-                slow.Add($"{what} into {into} from a managed sequence took {fastest["managed"]}, against {fastest["plain"]} from a plain one (2901)");
+                slow.Add($"{what} into {into} from a managed sequence, whose paired runs took {Median(managedPairs):F3} times as long as from a plain one " +
+                    $"(fastest {fastest["managed"]}, against {fastest["plain"]}) (2901)");
             }
 
-            if (single && fastest["plain"] >= fastest["bare"] * 1.3)
+            if (single && Median(plainPairs) >= 1.3)
             {
-                slow.Add($"{what} into {into} from a plain sequence took {fastest["plain"]}, against {fastest["bare"]} in a database without worf (2902)");
+                slow.Add($"{what} into {into} from a plain sequence, whose paired runs took {Median(plainPairs):F3} times as long as in a database without " +
+                    $"worf (fastest {fastest["plain"]}, against {fastest["bare"]}) (2902)");
             }
         }
 
-        Assert.IsEmpty(slow, $"the writes, the fastest run of each, that took too long: {string.Join("; ", slow)}");
+        Assert.IsEmpty(slow, $"the writes whose paired runs took too long: {string.Join("; ", slow)}");
     }
 
     /// <summary>
@@ -6022,10 +6150,18 @@ public sealed partial class SequenceRangeTests
     /// aggregate's draws went through the fmgr hook. A SELECT of several rows took 1.1 times as long and more (3203):
     /// the guard read its plan each time it ran, and each draw took one from the sequence's pool and marked itself under
     /// way with a locked write. Where PostgreSQL compiles the statements, an aggregate took 1.2 times as long (3201), as
-    /// its draws went through the fmgr hook. Each form runs in sessions of its own, over the managed and the plain
-    /// sequence in turn, a round's commands sent at once, and its fastest of eight rounds counts, after two that warm the
-    /// sessions up, measured again, four times at most, before it counts as slow. The test runs alone, as other tests'
-    /// load hides the difference, and on every version, as what the guard does to a statement differs by version.
+    /// its draws went through the fmgr hook. So do INSERTs of two rows whose rows draw, whose default draws, or that
+    /// insert a VALUES list of two rows, sent 200 times, which took 1.1 times as long (3303), as the guard checked each
+    /// of them as it started. On a server that compiles with JIT, statements over 2,000,000 rows that PostgreSQL
+    /// compiles, a count of draws, nine aggregates beside a draw, a draw in arithmetic and one in a filter, take less
+    /// than 1.1 times as long too. They took 1.1 to 1.2 times as long (3201): the guard sent the expression that draws
+    /// back to the interpreter, so the rest of it lost its compiled code. Each form runs in sessions of its own, over the
+    /// managed and the plain sequence in turn, a round's commands sent at once, and the median of its eight rounds, each
+    /// over the managed sequence against the plain one's beside it, counts, after two that warm the sessions up. A form
+    /// is measured again after the other forms, in sessions opened the other way round, four times at most, before it
+    /// counts as slow. The test's threads stay on one processor as it measures, as OneProcessor says. Commits don't wait
+    /// for the disk. The test runs alone, as other tests' load hides the difference, and on every version, as what the
+    /// guard does to a statement differs by version.
     /// </summary>
     /// <returns>The test.</returns>
     [TestMethod]
@@ -6034,7 +6170,7 @@ public sealed partial class SequenceRangeTests
     public async Task CommandsThatDrawOnceCostWhatPlainOnesDo()
     {
         CancellationToken token = TestContext.CancellationToken;
-        await using TestNode nodeA = await StartNodeAsync("node_a", token);
+        await using TestNode nodeA = await StartNodeAsync("node_a", token, NoCommitWait);
         static string Tables(string sequence) => $"""
             CREATE TABLE dt_{sequence} (id bigint DEFAULT nextval('{sequence}'), v int);
             CREATE TABLE identified_{sequence} (id bigint GENERATED ALWAYS AS IDENTITY, v int);
@@ -6048,29 +6184,53 @@ public sealed partial class SequenceRangeTests
             """, token);
         Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT bool_and(state = 'active') FROM worf.sequence_ranges", token),
             "node_a drawing from a block of each sequence");
-        (string What, string Statement, int Times)[] forms =
+        // The statements PostgreSQL compiles are measured only where it can compile them.
+        bool compiles = await nodeA.SafePsqlAsync(Database, "SET jit = on; SELECT pg_jit_available()", token) == "t";
+        (string What, string Statement, int Times, bool Compiled)[] forms =
         [
-            ("SELECT nextval", "SELECT nextval('{0}')", 200),
-            ("a one-row INSERT whose default draws", "INSERT INTO dt_{0} (v) VALUES (1)", 200),
-            ("a one-row INSERT into a table with an identity column", "INSERT INTO identified_{0} (v) VALUES (1)", 200),
-            ("a SELECT of 100 draws sent to the client", "SELECT nextval('{0}') FROM generate_series(1, 100)", 40),
-            ("a SELECT of 2 draws sent to the client", "SELECT nextval('{0}') FROM generate_series(1, 2)", 200),
-            ("a SELECT of 1,000 draws sent to the client", "SELECT nextval('{0}') FROM generate_series(1, 1000)", 10),
-            ("an aggregate of 100,000 draws", "SELECT count(nextval('{0}')) FROM generate_series(1, 100000)", 1),
+            ("SELECT nextval", "SELECT nextval('{0}')", 200, false),
+            ("a one-row INSERT whose default draws", "INSERT INTO dt_{0} (v) VALUES (1)", 200, false),
+            ("a one-row INSERT into a table with an identity column", "INSERT INTO identified_{0} (v) VALUES (1)", 200, false),
+            ("a SELECT of 100 draws sent to the client", "SELECT nextval('{0}') FROM generate_series(1, 100)", 40, false),
+            ("a SELECT of 2 draws sent to the client", "SELECT nextval('{0}') FROM generate_series(1, 2)", 200, false),
+            ("a SELECT of 1,000 draws sent to the client", "SELECT nextval('{0}') FROM generate_series(1, 1000)", 10, false),
+            ("an aggregate of 100,000 draws", "SELECT count(nextval('{0}')) FROM generate_series(1, 100000)", 1, false),
+            ("an INSERT of two rows that draw", "INSERT INTO dt_{0} (id, v) SELECT nextval('{0}'), 7 FROM generate_series(1, 2)", 200, false),
+            ("an INSERT of two rows whose default draws", "INSERT INTO dt_{0} (v) SELECT 7 FROM generate_series(1, 2)", 200, false),
+            ("an INSERT of a two-row VALUES list whose default draws", "INSERT INTO dt_{0} (v) VALUES (7), (8)", 200, false),
+            .. compiles ? s_compiledDraws : [],
         ];
         List<string> slow = [];
-        foreach ((string what, string statement, int times) in forms)
+        await using OneProcessor pinned = await OneProcessor.PinAsync(token);
+        // A form that measures slow is measured again once the others have been, four times at most, so that its attempts
+        // fall seconds apart: on CI's Windows runners, the first form's sessions on one side or the other took 10 to 20 µs
+        // a statement more for as long as its five attempts ran one after another.
+        Dictionary<string, (TimeSpan Managed, TimeSpan Plain)> fastest = forms.ToDictionary(form => form.What, _ => (TimeSpan.MaxValue, TimeSpan.MaxValue));
+        Dictionary<string, List<double>> paired = forms.ToDictionary(form => form.What, _ => new List<double>());
+        bool Slow(string what) => Median(paired[what]) >= 1.1;
+        for (int attempt = 0; attempt < 5; attempt++)
         {
-            string Text(string sequence) => statement.Replace("{0}", sequence, StringComparison.Ordinal);
-            TimeSpan managed = TimeSpan.MaxValue;
-            TimeSpan plain = TimeSpan.MaxValue;
-            for (int attempt = 0; attempt < 5 && (attempt == 0 || managed >= plain * 1.1); attempt++)
+            foreach ((string what, string statement, int times, bool compiled) in forms.Where(form => attempt == 0 || Slow(form.What)))
             {
-                await using NpgsqlConnection withManaged = await nodeA.OpenAsync(Database, token);
-                await using NpgsqlConnection withPlain = await nodeA.OpenAsync(Database, token);
+                string Text(string sequence) => statement.Replace("{0}", sequence, StringComparison.Ordinal);
+                (TimeSpan managed, TimeSpan plain) = fastest[what];
+
+                // The sessions open in turns, so that where the host runs the session it starts first falls to each side in
+                // turn.
+                await using NpgsqlConnection first = await nodeA.OpenAsync(Database, token);
+                await using NpgsqlConnection second = await nodeA.OpenAsync(Database, token);
+                (NpgsqlConnection withManaged, NpgsqlConnection withPlain) = attempt % 2 == 0 ? (first, second) : (second, first);
+                if (compiled)
+                {
+                    await ExecuteAsync(withManaged, CompiledEverything, token);
+                    await ExecuteAsync(withPlain, CompiledEverything, token);
+                }
+
                 (NpgsqlConnection Connection, string Text, bool Managed)[] runs = [(withManaged, Text("s1"), true), (withPlain, Text("plain_s"), false)];
                 for (int round = 0; round < 10; round++)
                 {
+                    TimeSpan managedRound = TimeSpan.Zero;
+                    TimeSpan plainRound = TimeSpan.Zero;
                     foreach ((NpgsqlConnection connection, string text, bool isManaged) in round % 2 == 0 ? runs : [.. runs.Reverse()])
                     {
                         // The round's commands go to the server at once, each its own transaction, as they would one after
@@ -6097,6 +6257,8 @@ public sealed partial class SequenceRangeTests
                         }
 
                         timing.Stop();
+                        managedRound = isManaged ? timing.Elapsed : managedRound;
+                        plainRound = isManaged ? plainRound : timing.Elapsed;
                         if (round >= 2 && isManaged && timing.Elapsed < managed)
                         {
                             managed = timing.Elapsed;
@@ -6106,18 +6268,152 @@ public sealed partial class SequenceRangeTests
                             plain = timing.Elapsed;
                         }
                     }
-                }
-            }
 
-            TestContext.WriteLine($"{what}: managed {managed.TotalMilliseconds:F3} ms, plain {plain.TotalMilliseconds:F3} ms");
-            if (managed >= plain * 1.1)
-            {
-                slow.Add($"{what} took {managed}, against {plain} over a plain sequence");
+                    if (round >= 2)
+                    {
+                        paired[what].Add(managedRound.TotalMilliseconds / plainRound.TotalMilliseconds);
+                    }
+                }
+
+                fastest[what] = (managed, plain);
+                TestContext.WriteLine($"{what}, attempt {attempt + 1}: managed {managed.TotalMilliseconds:F3} ms, plain {plain.TotalMilliseconds:F3} ms, " +
+                    $"median of the paired rounds {Median(paired[what]):F3}");
             }
         }
 
-        Assert.IsEmpty(slow, $"the commands, the fastest round of each, that took too long: {string.Join("; ", slow)}");
+        // What the guard did with 50 more of a form, sent at once in a session that logs at debug1: how the session's
+        // draws count themselves under way, and how many of the statements the guard kept and read the plans of.
+        async Task<string> GuardDidAsync(string statement, bool compiled, string sequence)
+        {
+            await using NpgsqlConnection probing = await nodeA.OpenAsync(Database, token);
+            await ExecuteAsync(probing, "SET log_min_messages = debug1", token);
+            if (compiled)
+            {
+                await ExecuteAsync(probing, CompiledEverything, token);
+            }
+
+            int logpos = nodeA.ReadLog().Length;
+            await using (NpgsqlBatch run = new(probing) { EnableErrorBarriers = true, Timeout = 120 })
+            {
+                for (int i = 0; i < 50; i++)
+                {
+                    run.BatchCommands.Add(new NpgsqlBatchCommand(statement.Replace("{0}", sequence, StringComparison.Ordinal)));
+                }
+
+                await using NpgsqlDataReader reader = await run.ExecuteReaderAsync(token);
+                do
+                {
+                    while (await reader.ReadAsync(token))
+                    {
+                        _ = reader.GetValue(0);
+                    }
+                }
+                while (await reader.NextResultAsync(token));
+            }
+
+            string[] lines = [.. nodeA.ReadLog()[logpos..].Split('\n').Where(line => line.Contains($"[{probing.ProcessID}]", StringComparison.Ordinal))];
+            int kept = lines.Count(line => line.Contains("kept a statement's draws to run it again", StringComparison.Ordinal));
+            int read = lines.Count(line => line.Contains("read a statement's plan for its calls of nextval", StringComparison.Ordinal));
+            string? marks = lines.FirstOrDefault(line => line.Contains("count themselves under way", StringComparison.Ordinal));
+            marks = marks is null ? "nothing on how its draws count themselves" : marks[(marks.IndexOf("draws", StringComparison.Ordinal))..].Trim();
+            return $"over {sequence}, 50 more were kept {kept} times and had their plans read {read} times, and {marks}";
+        }
+
+        // The CPU the server's processes spent on more rounds of a form over the managed sequence, against the plain one's,
+        // the rounds alternating, until each side has run a second and a half, which tells the work the managed
+        // statements cost from time their server waited.
+        async Task<double> CpuPairedAsync(string statement, int times, bool compiled)
+        {
+            await using NpgsqlConnection withManaged = await nodeA.OpenAsync(Database, token);
+            await using NpgsqlConnection withPlain = await nodeA.OpenAsync(Database, token);
+            if (compiled)
+            {
+                await ExecuteAsync(withManaged, CompiledEverything, token);
+                await ExecuteAsync(withPlain, CompiledEverything, token);
+            }
+
+            long[] used = new long[2];
+            Stopwatch running = Stopwatch.StartNew();
+            for (int round = 0; round < 400 && running.Elapsed < TimeSpan.FromSeconds(3); round++)
+            {
+                foreach ((NpgsqlConnection connection, string sequence, int side) in new[] { (withManaged, "s1", 0), (withPlain, "plain_s", 1) })
+                {
+                    await using NpgsqlBatch run = new(connection) { EnableErrorBarriers = true, Timeout = 120 };
+                    for (int i = 0; i < times; i++)
+                    {
+                        run.BatchCommands.Add(new NpgsqlBatchCommand(statement.Replace("{0}", sequence, StringComparison.Ordinal)));
+                    }
+
+                    long before = BackendCpu.Read(connection.ProcessID);
+                    await using (NpgsqlDataReader reader = await run.ExecuteReaderAsync(token))
+                    {
+                        do
+                        {
+                            while (await reader.ReadAsync(token))
+                            {
+                                _ = reader.GetValue(0);
+                            }
+                        }
+                        while (await reader.NextResultAsync(token));
+                    }
+
+                    used[side] += round >= 2 ? BackendCpu.Read(connection.ProcessID) - before : 0;
+                }
+            }
+
+            return used[1] > 0 ? (double)used[0] / used[1] : double.NaN;
+        }
+
+        foreach ((string what, (TimeSpan managed, TimeSpan plain)) in fastest.Where(form => Slow(form.Key)))
+        {
+            (_, string statement, int times, bool compiled) = forms.First(form => form.What == what);
+            slow.Add($"{what}, whose paired rounds took {Median(paired[what]):F3} times as long over the managed sequence as over the plain one " +
+                $"(fastest {managed}, against {plain}), and its server {await CpuPairedAsync(statement, times, compiled):F3} times the CPU; " +
+                $"{await GuardDidAsync(statement, compiled, "s1")}; " + await GuardDidAsync(statement, compiled, "plain_s"));
+        }
+
+        Assert.IsEmpty(slow, $"the commands whose paired rounds took too long: {string.Join("; ", slow)}");
     }
+
+    // Has a node's commits not wait for the disk, whose time, beside other work that writes, varies more than the cost
+    // of the statements a cost test compares.
+    private const string NoCommitWait = "synchronous_commit = off";
+
+    // The middle of a cost test's ratios of paired rounds, the mean of the two in the middle for an even count, or 1
+    // for none. A host that slows and speeds up as it runs, as CI's do, slows both rounds of a pair alike, where the
+    // fastest round of each side may fall in different moments: on a macOS runner, forms that cost the same measured
+    // 0.77 to 1.30 times by their fastest rounds.
+    private static double Median(List<double> ratios)
+    {
+        if (ratios.Count == 0)
+        {
+            return 1;
+        }
+
+        List<double> sorted = [.. ratios.Order()];
+        int middle = sorted.Count / 2;
+        return sorted.Count % 2 == 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+    }
+
+    // Has a session compile every statement with JIT, as cheaply as PostgreSQL may judge it.
+    private const string CompiledEverything = "SET jit = on; SET jit_above_cost = 0; SET jit_inline_above_cost = 0; SET jit_optimize_above_cost = 0";
+
+    // Statements over 2,000,000 rows that draw from the sequence {0} at each, which PostgreSQL compiles with JIT in a
+    // session that compiles everything (3201): a count of draws, nine aggregates beside a draw, a draw in arithmetic and
+    // one in a filter.
+    private static readonly (string What, string Statement, int Times, bool Compiled)[] s_compiledDraws =
+    [
+        ("a compiled count of 2,000,000 draws", "SELECT count(nextval('{0}')) FROM generate_series(1, 2000000)", 1, true),
+        ("nine compiled aggregates beside a draw, over 2,000,000 rows",
+            "SELECT count(nextval('{0}')), sum(g), sum(g * 2), sum(g % 7), avg(g), max(g), min(g), sum((g * g) % 13), bit_or(g) FROM generate_series(1::bigint, 2000000) g",
+            1, true),
+        ("a compiled draw in arithmetic, over 2,000,000 rows",
+            "SELECT sum(nextval('{0}') + (g * 3 + 1) % 7 + (g * 5 + 2) % 11 + (g * 7 + 3) % 13 + (g * 11 + 5) % 17) FROM generate_series(1::bigint, 2000000) g",
+            1, true),
+        ("a compiled draw in a filter, over 2,000,000 rows",
+            "SELECT count(*) FROM generate_series(1::bigint, 2000000) g WHERE nextval('{0}') > 0 AND (g * 3 + 1) % 7 <> 9 AND (g * 5 + 2) % 11 <> 12 AND (g * 7 + 3) % 13 <> 14",
+            1, true),
+    ];
 
     /// <summary>
     /// INSERTs with their values written in, so that each statement's text is new, into a table whose default draws
@@ -6203,11 +6499,166 @@ public sealed partial class SequenceRangeTests
     }
 
     /// <summary>
+    /// Statements that draw once a row cost what they cost in a database without worf, less than 1.1 times as long,
+    /// over a managed sequence and over a plain one. With a text the session hasn't sent before, each time: SELECT
+    /// nextval, and SELECTs of 2 and of 100 draws, sent 500 and 100 times, and INSERTs of two rows that draw, sent 500
+    /// times, into a column of the value's type and into a wider one, whose conversion a scan of the SELECT makes. They
+    /// took up to twice as long (3300, 3302): the guard wrote out each new statement's plan to find its calls of nextval,
+    /// and checked each row of the INSERT into the wider column, as it didn't see the scan pass the draws on. And
+    /// PL/pgSQL loops of 1,000 draws, sent three times, that assign each draw to a variable, select it into one, or
+    /// PERFORM it, which took 1.1 to 1.4 times as long (3301, 3302): each statement's draw counted itself in a call into
+    /// worf, or the guard read each plain statement's plan as it started. Each form runs in sessions of its own, in turn,
+    /// a round's commands sent at once, and the median of its eight rounds, each over a sequence against the database
+    /// without worf's beside it, counts, after two that warm the sessions up, measured again in new sessions, four times
+    /// at most, before it counts as slow. The test's threads stay on one processor as it measures, as OneProcessor says.
+    /// Commits don't wait for the disk.
+    /// The test runs alone, as other tests' load hides the difference, and on every version, as plans differ by version.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [TestMethod]
+    [DoNotParallelize]
+    [TestCategory("EveryVersion")]
+    public async Task StatementsThatDrawCostWhatTheyDoWithoutWorf()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using TestNode nodeA = await StartNodeAsync("node_a", token, NoCommitWait);
+        static string Table(string sequence) => $"CREATE SEQUENCE {sequence}; CREATE TABLE dt_{sequence} (id bigint DEFAULT nextval('{sequence}'), v int, w bigint);";
+        _ = await nodeA.SafePsqlAsync(Database, $"""
+            {Table("s1")}
+            {Table("plain_s")}
+            SELECT worf.enable_sequence_range('s1', participants := '{"{}"}', range_size := 100000000);
+            """, token);
+        _ = await nodeA.SafePsqlAsync(Database, "CREATE DATABASE bare", token);
+        _ = await nodeA.SafePsqlAsync("bare", Table("plain_s"), token);
+        Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT bool_and(state = 'active') FROM worf.sequence_ranges", token),
+            "node_a drawing from a block of s1");
+        const string Loop = "DO $$ DECLARE x bigint; BEGIN FOR i IN 1..1000 LOOP {1}; END LOOP; END $$";
+        (string What, string Statement, int Times)[] forms =
+        [
+            ("SELECT nextval, with a new text each time", "SELECT nextval('{0}'), {1}", 500),
+            ("a SELECT of 2 draws, with a new text each time", "SELECT nextval('{0}'), {1} FROM generate_series(1, 2)", 500),
+            ("a SELECT of 100 draws, with a new text each time", "SELECT nextval('{0}'), {1} FROM generate_series(1, 100)", 100),
+            ("an INSERT of two rows that draw, with a new text each time", "INSERT INTO dt_{0} (id, v) SELECT nextval('{0}'), {1} FROM generate_series(1, 2)", 500),
+            ("an INSERT of two rows that draw, into a wider column, with a new text each time",
+                "INSERT INTO dt_{0} (id, w) SELECT nextval('{0}'), {1} FROM generate_series(1, 2)", 500),
+            ("a PL/pgSQL loop that assigns 1,000 draws", Loop.Replace("{1}", "x := nextval('{0}')", StringComparison.Ordinal), 3),
+            ("a PL/pgSQL loop that selects 1,000 draws into a variable", Loop.Replace("{1}", "SELECT nextval('{0}') INTO x", StringComparison.Ordinal), 3),
+            ("a PL/pgSQL loop that performs 1,000 draws", Loop.Replace("{1}", "PERFORM nextval('{0}')", StringComparison.Ordinal), 3),
+        ];
+        (string Name, string Database, string Sequence)[] runs = [("managed", Database, "s1"), ("plain", Database, "plain_s"), ("without worf", "bare", "plain_s")];
+        long next = 0;
+        List<string> slow = [];
+        await using OneProcessor pinned = await OneProcessor.PinAsync(token);
+        foreach ((string what, string statement, int times) in forms)
+        {
+            // Each attempt's rounds are compared with one another, so that a round the host ran fast doesn't stand
+            // against the rounds of the next attempt.
+            Dictionary<string, TimeSpan> fastest = [];
+            List<double> managedPairs = [];
+            List<double> plainPairs = [];
+            bool Slow() => Median(managedPairs) >= 1.1 || Median(plainPairs) >= 1.1;
+            for (int attempt = 0; attempt < 5 && (attempt == 0 || Slow()); attempt++)
+            {
+                fastest = runs.ToDictionary(run => run.Name, _ => TimeSpan.MaxValue);
+                managedPairs = [];
+                plainPairs = [];
+                List<NpgsqlConnection> sessions = [];
+                try
+                {
+                    foreach ((_, string database, _) in runs)
+                    {
+                        sessions.Add(await nodeA.OpenAsync(database, token));
+                    }
+
+                    for (int round = 0; round < 10; round++)
+                    {
+                        // Each round's statements are new to every session, and the same in each but for the sequence.
+                        long first = next;
+                        next += times;
+                        Dictionary<string, TimeSpan> took = [];
+                        foreach (int run in round % 2 == 0 ? Enumerable.Range(0, runs.Length) : Enumerable.Range(0, runs.Length).Reverse())
+                        {
+                            await using NpgsqlBatch batch = new(sessions[run]) { EnableErrorBarriers = true, Timeout = 120 };
+                            for (int i = 0; i < times; i++)
+                            {
+                                batch.BatchCommands.Add(new NpgsqlBatchCommand(statement.Replace("{0}", runs[run].Sequence, StringComparison.Ordinal)
+                                    .Replace("{1}", (first + i).ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)));
+                            }
+
+                            Stopwatch timing = Stopwatch.StartNew();
+                            await using (NpgsqlDataReader reader = await batch.ExecuteReaderAsync(token))
+                            {
+                                do
+                                {
+                                    while (await reader.ReadAsync(token))
+                                    {
+                                        _ = reader.GetValue(0);
+                                    }
+                                }
+                                while (await reader.NextResultAsync(token));
+                            }
+
+                            timing.Stop();
+                            took[runs[run].Name] = timing.Elapsed;
+                            if (round >= 2 && timing.Elapsed < fastest[runs[run].Name])
+                            {
+                                fastest[runs[run].Name] = timing.Elapsed;
+                            }
+                        }
+
+                        if (round >= 2)
+                        {
+                            managedPairs.Add(took["managed"].TotalMilliseconds / took["without worf"].TotalMilliseconds);
+                            plainPairs.Add(took["plain"].TotalMilliseconds / took["without worf"].TotalMilliseconds);
+                        }
+                    }
+                }
+                finally
+                {
+                    foreach (NpgsqlConnection session in sessions)
+                    {
+                        await session.DisposeAsync();
+                    }
+                }
+            }
+
+            TestContext.WriteLine($"{what}: {string.Join(", ", fastest.Select(run => $"{run.Key} {run.Value.TotalMilliseconds:F3} ms"))}, " +
+                $"medians of the paired rounds {Median(managedPairs):F3} managed and {Median(plainPairs):F3} plain");
+            if (Slow())
+            {
+                // What the guard did with 50 more of the form, sent one at a time in a session that logs the guard's
+                // reads of a plan and keeps of a statement, tells whether it went by what it kept.
+                await using NpgsqlConnection probing = await nodeA.OpenAsync(Database, token);
+                await ExecuteAsync(probing, "SET log_min_messages = debug1", token);
+                int logpos = nodeA.ReadLog().Length;
+                for (int i = 0; i < 50; i++)
+                {
+                    await using NpgsqlCommand probe = new(statement.Replace("{0}", "s1", StringComparison.Ordinal)
+                        .Replace("{1}", (next++).ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal), probing);
+                    _ = await probe.ExecuteNonQueryAsync(token);
+                }
+
+                string[] lines = [.. nodeA.ReadLog()[logpos..].Split('\n').Where(line => line.Contains($"[{probing.ProcessID}]", StringComparison.Ordinal))];
+                int kept = lines.Count(line => line.Contains("kept a statement's draws to run it again", StringComparison.Ordinal));
+                int read = lines.Count(line => line.Contains("read a statement's plan for its calls of nextval", StringComparison.Ordinal));
+                slow.Add($"{what}, whose paired rounds took {Median(managedPairs):F3} times as long over a managed sequence and {Median(plainPairs):F3} " +
+                    $"over a plain one as without worf (fastest {fastest["managed"]}, {fastest["plain"]} and {fastest["without worf"]}); of 50 more over " +
+                    $"the managed sequence, the guard kept {kept} and read the plans of {read}");
+            }
+        }
+
+        Assert.IsEmpty(slow, $"the statements whose paired rounds took too long: {string.Join("; ", slow)}");
+    }
+
+    /// <summary>
     /// A session that sends many statements that draw, each with a long text of its own, holds no more once it has
     /// sent 600 more of them: the guard kept what it read of each statement by its text, up to 1,000 texts, so a
     /// session that sent statements of 30 kB grew by about 120 kB for each, 70 MB for the 600. It now keeps 512k
     /// characters of texts at most. The session's private memory, which the .NET runtime's heap is in, is read once
-    /// 600 statements have brought the heap to its size, and again after 600 more, and grows by less than 16 MB.
+    /// 600 statements have brought the heap to its size, and again after each of two runs of 600 more, and grows by
+    /// less than 16 MB over one of them at least: texts kept for each statement grow it over both, where a step the
+    /// process took once doesn't, as a session on one of CI's Windows runners grew by 23 MB over one run, which the
+    /// same statements on a Windows desktop, at this head and at 3e0c2d4, never did over 8,400.
     /// </summary>
     /// <returns>The test.</returns>
     [TestMethod]
@@ -6236,9 +6687,11 @@ public sealed partial class SequenceRangeTests
         await SendAsync(600);
         long before = PrivateMemory(session.ProcessID);
         await SendAsync(600);
+        long middle = PrivateMemory(session.ProcessID);
+        await SendAsync(600);
         long after = PrivateMemory(session.ProcessID);
-        TestContext.WriteLine($"the session's private memory: {before} kB after 600 statements, {after} kB after 1,200");
-        Assert.IsLessThan(16L << 10, after - before, "the kB the session's private memory grew by over 600 statements of 30 kB");
+        TestContext.WriteLine($"the session's private memory: {before} kB after 600 statements, {middle} kB after 1,200, {after} kB after 1,800");
+        Assert.IsLessThan(16L << 10, Math.Min(middle - before, after - middle), "the kB the session's private memory grew by over each 600 statements of 30 kB, the lesser");
     }
 
     /// <summary>
@@ -6437,7 +6890,7 @@ public sealed partial class SequenceRangeTests
         CancellationToken token = TestContext.CancellationToken;
         await using TestNode nodeA = await StartNodeAsync("node_a", token);
         const string Additions = "FOR i IN 1..100000 LOOP y := i + 1; END LOOP";
-        Dictionary<string, TimeSpan> took = await TimeLoopsAsync(nodeA,
+        (Dictionary<string, TimeSpan> took, _) = await TimeLoopsAsync(nodeA,
         [
             ("fresh", false, Additions),
             ("after a draw", true, Additions),
@@ -6458,9 +6911,10 @@ public sealed partial class SequenceRangeTests
     /// <summary>
     /// Times DO blocks that loop 100,000 times on one connection, or statements given whole, each kind in turn, 14 times
     /// over, some after a draw from the managed sequence s1 in their transaction, and gives each kind's fastest 8 of its
-    /// last 12, summed.
+    /// last 12, summed, and its last 12 in the order they ran.
     /// </summary>
-    private static async Task<Dictionary<string, TimeSpan>> TimeLoopsAsync(TestNode node, (string Kind, bool AfterDraw, string Body)[] loops, CancellationToken token)
+    private static async Task<(Dictionary<string, TimeSpan> Took, Dictionary<string, List<TimeSpan>> Each)> TimeLoopsAsync(TestNode node,
+        (string Kind, bool AfterDraw, string Body)[] loops, CancellationToken token)
     {
         _ = await node.SafePsqlAsync(Database, """
             CREATE SEQUENCE s1; CREATE SEQUENCE plain_s;
@@ -6495,7 +6949,7 @@ public sealed partial class SequenceRangeTests
             }
         }
 
-        return times.ToDictionary(kind => kind.Key, kind => TimeSpan.FromTicks(kind.Value.Order().Take(8).Sum(time => time.Ticks)));
+        return (times.ToDictionary(kind => kind.Key, kind => TimeSpan.FromTicks(kind.Value.Order().Take(8).Sum(time => time.Ticks))), times);
     }
 
     /// <summary>
@@ -8715,14 +9169,19 @@ public sealed partial class SequenceRangeTests
     private static async Task HoldRelayedReportAsync(TestNode node, NpgsqlConnection holder, NpgsqlTransaction? holding, string sequence, string via,
         CancellationToken token)
     {
+        // A node's report has one row, whose relaying neighbor is the last one whose relay of it the node took in, so the
+        // report is put back as the given neighbor's, and held only as such: node_b relays back the report node_a
+        // relayed to it, and the row node_a then keeps is node_b's, which a drop that forgets node_c doesn't wait for.
         for (int i = 0; i < 50; i++)
         {
             _ = await node.SafePsqlAsync(Database, $"""
                 INSERT INTO worf.sequence_range_node (seqoid, node_id, node_name, via_node, reported_at)
-                VALUES ('{sequence}'::regclass, 2000002, 'relayed_by_c', {via}, now()) ON CONFLICT DO NOTHING
+                VALUES ('{sequence}'::regclass, 2000002, 'relayed_by_c', {via}, now())
+                ON CONFLICT (seqoid, node_id) DO UPDATE SET via_node = excluded.via_node, reported_at = excluded.reported_at
                 """, token);
             await using NpgsqlCommand hold = new(
-                $"SELECT 1 FROM worf.sequence_range_node WHERE seqoid = '{sequence}'::regclass AND node_id = 2000002 FOR UPDATE", holder, holding);
+                $"SELECT 1 FROM worf.sequence_range_node WHERE seqoid = '{sequence}'::regclass AND node_id = 2000002 AND via_node = {via} FOR UPDATE",
+                holder, holding);
             if (await hold.ExecuteScalarAsync(token) is not null)
             {
                 return;
@@ -14444,6 +14903,31 @@ public sealed partial class SequenceRangeTests
             await connection.DisposeAsync();
             throw;
         }
+    }
+
+    /// <summary>
+    /// Finds the entries of a log whose first line says any of some words, each with the lines that follow it from the
+    /// same process, as its DETAIL, CONTEXT and STATEMENT.
+    /// </summary>
+    private static string[] LoggedEntries(string log, params string[] words)
+    {
+        string[] lines = log.Split('\n');
+        List<string> entries = [];
+        for (int i = 0; i < lines.Length; i++)
+        {
+            int prefix = lines[i].IndexOf("]: ", StringComparison.Ordinal);
+            int process = lines[i].IndexOf("] [", StringComparison.Ordinal);
+            if (prefix < 0 || process < 0 || !words.Any(word => lines[i].Contains(word, StringComparison.Ordinal)))
+            {
+                continue;
+            }
+
+            // A line of the same entry has the same process and session tags, which follow the time.
+            string tags = lines[i][(process + 2)..prefix];
+            entries.Add(string.Join("\n", lines.Skip(i).Take(6).TakeWhile((line, k) => k == 0 || line.Contains(tags, StringComparison.Ordinal) || !line.StartsWith('['))));
+        }
+
+        return [.. entries];
     }
 
     /// <summary>

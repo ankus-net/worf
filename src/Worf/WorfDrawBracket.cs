@@ -55,6 +55,34 @@ internal struct WorfDrawBracket
     public long PoolTake;
 
     /// <summary>
+    /// Whether the bracket stands in an expression PostgreSQL compiles, where its step tells which of two calls runs
+    /// rather than putting one in the draw's place.
+    /// </summary>
+    public bool Compiled;
+
+    /// <summary>
+    /// Where the step before the draw tells, in an expression PostgreSQL compiles, whether the draw may go on at once:
+    /// true for PostgreSQL's own call, false for the one that goes through the guard.
+    /// </summary>
+    public ulong Goes;
+
+    /// <summary>
+    /// The null flag of <see cref="Goes"/>, which is never set.
+    /// </summary>
+    public bool GoesNull;
+
+    /// <summary>
+    /// Where the step before the draw tells, in an expression PostgreSQL compiles, whether the draw that goes on at once
+    /// takes the form that checks no privilege.
+    /// </summary>
+    public ulong Unchecking;
+
+    /// <summary>
+    /// The null flag of <see cref="Unchecking"/>, which is never set.
+    /// </summary>
+    public bool UncheckingNull;
+
+    /// <summary>
     /// The sequence the draw draws from.
     /// </summary>
     public uint Seqoid;
