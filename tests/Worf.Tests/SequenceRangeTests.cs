@@ -6076,6 +6076,7 @@ public sealed partial class SequenceRangeTests
         await using NpgsqlConnection without = await nodeA.OpenAsync("bare", token);
         List<string> slow = [];
         await using OneProcessor pinned = await OneProcessor.PinAsync(token);
+        TestContext.WriteLine(pinned.ToString());
         await pinned.KeepAwayAsync(with.ProcessID, token);
         await pinned.KeepAwayAsync(without.ProcessID, token);
         foreach ((string what, string statement, string column, string into) in forms)
@@ -6210,6 +6211,7 @@ public sealed partial class SequenceRangeTests
         ];
         List<string> slow = [];
         await using OneProcessor pinned = await OneProcessor.PinAsync(token);
+        TestContext.WriteLine(pinned.ToString());
         // A form that measures slow is measured again once the others have been, four times at most, so that its attempts
         // fall seconds apart: on CI's Windows runners, the first form's sessions on one side or the other took 10 to 20 µs
         // a statement more for as long as its five attempts ran one after another.
@@ -6434,6 +6436,7 @@ public sealed partial class SequenceRangeTests
         long next = 0;
         List<string> slow = [];
         await using OneProcessor pinned = await OneProcessor.PinAsync(token);
+        TestContext.WriteLine(pinned.ToString());
         foreach ((string what, Func<long, string[]> statements) in forms)
         {
             TimeSpan managed = TimeSpan.MaxValue;
@@ -6555,6 +6558,7 @@ public sealed partial class SequenceRangeTests
         long next = 0;
         List<string> slow = [];
         await using OneProcessor pinned = await OneProcessor.PinAsync(token);
+        TestContext.WriteLine(pinned.ToString());
         foreach ((string what, string statement, int times) in forms)
         {
             // Each attempt's rounds are compared with one another, so that a round the host ran fast doesn't stand

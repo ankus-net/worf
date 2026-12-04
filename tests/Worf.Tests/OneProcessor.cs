@@ -9,23 +9,27 @@ namespace Worf.Tests;
 /// again once disposed. In a quiet Linux virtual machine, a client whose threads woke on whichever processor was free
 /// made a round of 40 statements take four times as long, and the fastest of 48 rounds differ by 0.6 to 1.9 times
 /// between two sessions sending the same statements; with the client on one processor, they agree within a hundredth.
-/// The servers' sessions a test measures run on the process's other processors, as a session that shares the client's
-/// waits for it: on a CI runner of four processors, a session's SELECTs of 100 draws took 1.63 times as long as its
-/// twin's for the same CPU, and sessions put on the client's processor on purpose measured 1.1 to 1.4. The threads are
-/// moved with taskset, on Linux only: on CI's Windows runners, a client held to one processor made the session it
-/// started first slower still.
+/// The servers' sessions a test measures run on the process's processors outside the client's core, as one beside the
+/// client costs more: on CI's Linux runners, of four processors, one measured session in three, on either side, used
+/// 1.2 to 1.35 times the CPU of its twin over all its rounds, while it neither waited for a processor nor slept more,
+/// and a session put on the client's processor on purpose measured 1.1 to 1.4. Where the
+/// client's core has no other processor the process can use, the sessions run anywhere but on the client's. The
+/// threads are moved with taskset, on Linux only: on CI's Windows runners, a client held to one processor made the
+/// session it started first slower still.
 /// </summary>
 internal sealed class OneProcessor : IAsyncDisposable
 {
-    // The process's affinity mask before, to put back, or null if its threads weren't moved, and the processor they
-    // were moved to.
+    // The process's affinity mask before, to put back, or null if its threads weren't moved, the processor they were
+    // moved to, and those the measured sessions run on.
     private readonly string? _mask;
     private readonly int _processor;
+    private readonly List<int> _away;
 
-    private OneProcessor(string? mask, int processor = -1)
+    private OneProcessor(string? mask, int processor = -1, List<int>? away = null)
     {
         _mask = mask;
         _processor = processor;
+        _away = away ?? [];
     }
 
     /// <summary>
@@ -54,7 +58,7 @@ internal sealed class OneProcessor : IAsyncDisposable
             int processor = Thread.GetCurrentProcessorId();
             (int moved, _, _) = await ProcessRunner.RunAsync("taskset",
                 ["-a", "-p", "-c", processor.ToString(CultureInfo.InvariantCulture), process], cancellationToken);
-            return moved == 0 ? new OneProcessor(mask, processor) : new OneProcessor(null);
+            return moved == 0 ? new OneProcessor(mask, processor, Away(mask, processor)) : new OneProcessor(null);
         }
         catch (Win32Exception)
         {
@@ -64,32 +68,56 @@ internal sealed class OneProcessor : IAsyncDisposable
     }
 
     /// <summary>
-    /// Has a server's session run on any processor the test process could but the one its threads were moved to.
+    /// Has a server's session run on the processors the test process could use outside the core its threads were moved
+    /// to.
     /// </summary>
     /// <param name="pid">The session's server process.</param>
     /// <param name="cancellationToken">Cancels the move.</param>
     /// <returns>The work.</returns>
     public async Task KeepAwayAsync(int pid, CancellationToken cancellationToken)
     {
-        if (_mask is null)
+        if (_away.Count > 0)
         {
-            return;
+            _ = await ProcessRunner.RunAsync("taskset", ["-p", "-c", string.Join(',', _away), pid.ToString(CultureInfo.InvariantCulture)], cancellationToken);
         }
+    }
 
-        BigInteger allowed = BigInteger.Parse("0" + _mask.Replace(",", "", StringComparison.Ordinal), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
-        List<int> others = [];
+    /// <summary>
+    /// Describes where the client and the sessions it measures run, as a cost test reports it.
+    /// </summary>
+    /// <returns>The description.</returns>
+    public override string ToString() => _mask is null
+        ? "the client's threads run where the system puts them"
+        : string.Create(CultureInfo.InvariantCulture, $"the client runs on processor {_processor}, the sessions it measures on {string.Join(',', _away)}");
+
+    // The processors of an affinity mask outside a processor's core, as the system lists the core's threads, or, where
+    // that leaves none, all but the processor.
+    private static List<int> Away(string mask, int processor)
+    {
+        BigInteger allowed = BigInteger.Parse("0" + mask.Replace(",", "", StringComparison.Ordinal), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+        List<int> usable = [];
         for (int cpu = 0; cpu < 4096 && allowed >> cpu != BigInteger.Zero; cpu++)
         {
-            if (cpu != _processor && !(allowed >> cpu & BigInteger.One).IsZero)
+            if (!(allowed >> cpu & BigInteger.One).IsZero)
             {
-                others.Add(cpu);
+                usable.Add(cpu);
             }
         }
 
-        if (others.Count > 0)
+        HashSet<int> core = [processor];
+        string threads = $"/sys/devices/system/cpu/cpu{processor.ToString(CultureInfo.InvariantCulture)}/topology/thread_siblings_list";
+        if (File.Exists(threads))
         {
-            _ = await ProcessRunner.RunAsync("taskset", ["-p", "-c", string.Join(',', others), pid.ToString(CultureInfo.InvariantCulture)], cancellationToken);
+            // The list reads as "2-3" or "2,14".
+            foreach (int[] ends in File.ReadAllText(threads).Trim().Split(',', StringSplitOptions.RemoveEmptyEntries)
+                .Select(part => part.Split('-').Select(end => int.Parse(end, CultureInfo.InvariantCulture)).ToArray()))
+            {
+                core.UnionWith(Enumerable.Range(ends[0], ends[^1] - ends[0] + 1));
+            }
         }
+
+        List<int> outside = [.. usable.Where(cpu => !core.Contains(cpu))];
+        return outside.Count > 0 ? outside : [.. usable.Where(cpu => cpu != processor)];
     }
 
     /// <summary>
