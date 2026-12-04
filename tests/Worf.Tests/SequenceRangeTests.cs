@@ -6756,9 +6756,13 @@ public sealed partial class SequenceRangeTests
     /// session that sent statements of 30 kB grew by about 120 kB for each, 70 MB for the 600. It now keeps 512k
     /// characters of texts at most. The session's private memory, which the .NET runtime's heap is in, is read once
     /// 600 statements have brought the heap to its size, and again after each of two runs of 600 more, and grows by
-    /// less than 16 MB over one of them at least: texts kept for each statement grow it over both, where a step the
-    /// process took once doesn't, as a session on one of CI's Windows runners grew by 23 MB over one run, which the
-    /// same statements on a Windows desktop, at this head and at 3e0c2d4, never did over 8,400.
+    /// less than 16 MB over each of them. A session in a database without worf, where worf's hooks stand aside, sends
+    /// the same statements in turn, and the memory of both sessions every 100 statements is reported, so that a growth
+    /// shows whether it is worf's: on a Windows desktop, worf's session grows by 64 kB every 400 statements, the 160
+    /// bytes each allocates on the .NET heap before its first collection, and the other's not at all. A session on one
+    /// of CI's Windows runners grew by 23 MB over one run once, at 5ffe833, whose guard differs from this one in 61
+    /// lines, which this desktop never shows; the test passed then if either run grew less (3401). On macOS, where .NET
+    /// reads a process's private memory as 0, the session's resident memory counts, as ps gives it (3402).
     /// </summary>
     /// <returns>The test.</returns>
     [TestMethod]
@@ -6784,14 +6788,32 @@ public sealed partial class SequenceRangeTests
             }
         }
 
-        await SendAsync(600);
-        long before = PrivateMemory(session.ProcessID);
-        await SendAsync(600);
-        long middle = PrivateMemory(session.ProcessID);
-        await SendAsync(600);
-        long after = PrivateMemory(session.ProcessID);
-        TestContext.WriteLine($"the session's private memory: {before} kB after 600 statements, {middle} kB after 1,200, {after} kB after 1,800");
-        Assert.IsLessThan(16L << 10, Math.Min(middle - before, after - middle), "the kB the session's private memory grew by over each 600 statements of 30 kB, the lesser");
+        _ = await nodeA.SafePsqlAsync(Database, "CREATE DATABASE bare", token);
+        _ = await nodeA.SafePsqlAsync("bare", "CREATE SEQUENCE s1", token);
+        await using NpgsqlConnection bareSession = await nodeA.OpenAsync("bare", token);
+        int bareSent = 0;
+        List<string> trace = [];
+        List<long> readings = [];
+        for (int step = 1; step <= 18; step++)
+        {
+            await SendAsync(100);
+            for (int i = 0; i < 100; i++, bareSent++)
+            {
+                await using NpgsqlCommand draw = new(string.Create(CultureInfo.InvariantCulture, $"SELECT nextval('s1'), length('{bareSent}-{padding}')"), bareSession);
+                _ = await draw.ExecuteScalarAsync(token);
+            }
+
+            long used = await PrivateMemoryAsync(session.ProcessID, token);
+            long without = await PrivateMemoryAsync(bareSession.ProcessID, token);
+            readings.Add(used);
+            trace.Add(string.Create(CultureInfo.InvariantCulture, $"{step * 100}: {used} kB, without worf {without} kB"));
+        }
+
+        (long before, long middle, long after) = (readings[5], readings[11], readings[17]);
+        Assert.IsGreaterThan(0L, before, "the kB of the session's private memory read");
+        TestContext.WriteLine($"the session's private memory: {before} kB after 600 statements, {middle} kB after 1,200, {after} kB after 1,800; {string.Join("; ", trace)}");
+        Assert.IsLessThan(16L << 10, middle - before, $"the kB the session's private memory grew by over the second 600 statements of 30 kB; {string.Join("; ", trace)}");
+        Assert.IsLessThan(16L << 10, after - middle, $"the kB the session's private memory grew by over the third 600 statements of 30 kB; {string.Join("; ", trace)}");
     }
 
     /// <summary>
@@ -8743,8 +8765,16 @@ public sealed partial class SequenceRangeTests
     }
 
     // A backend's private memory, in kB: its anonymous resident pages on Linux, its private bytes on Windows.
-    private static long PrivateMemory(int pid)
+    // A process's private memory, in kB: on Linux its anonymous resident memory, on Windows its private bytes, and on
+    // macOS, where .NET reads private memory as 0, its resident memory as ps gives it.
+    private static async Task<long> PrivateMemoryAsync(int pid, CancellationToken token)
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            (int exit, string output, _) = await ProcessRunner.RunAsync("ps", ["-o", "rss=", "-p", pid.ToString(CultureInfo.InvariantCulture)], token);
+            return exit == 0 && long.TryParse(output.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long resident) ? resident : 0;
+        }
+
         if (!OperatingSystem.IsLinux())
         {
             using Process process = Process.GetProcessById(pid);
