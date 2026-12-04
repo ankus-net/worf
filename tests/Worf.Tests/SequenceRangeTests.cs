@@ -6255,8 +6255,14 @@ public sealed partial class SequenceRangeTests
             """, token);
         Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT bool_and(state = 'active') FROM worf.sequence_ranges", token),
             "node_a drawing from a block of each sequence");
-        // The statements PostgreSQL compiles are measured only where it can compile them.
+        // The statements PostgreSQL compiles are measured only where it can compile them, which a run that says it has a
+        // JIT provider, as CI's Linux jobs do, must: no CI job had one, so the compiled forms ran in none (3404).
         bool compiles = await nodeA.SafePsqlAsync(Database, "SET jit = on; SELECT pg_jit_available()", token) == "t";
+        if (Environment.GetEnvironmentVariable("WORF_TEST_JIT") == "1")
+        {
+            Assert.IsTrue(compiles, "the server's JIT provider, which WORF_TEST_JIT says it has");
+        }
+
         (string What, string Statement, int Times, bool Compiled)[] forms =
         [
             ("SELECT nextval", "SELECT nextval('{0}')", 200, false),

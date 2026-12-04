@@ -38,7 +38,9 @@ runs:
         # needed. The runner's own mirror, first in its mirror list, sometimes serves a few kilobytes a second, which
         # would take most of the job's time, so the download, which takes seconds, gets three minutes before it's made
         # again without that mirror.
-        packages=(clang-20 libclang-20-dev bison flex libreadline-dev zlib1g-dev libicu-dev pkg-config)
+        # LLVM's own development files build PostgreSQL's JIT provider, which the cost tests' compiled forms and the
+        # guard's compiled brackets need.
+        packages=(clang-20 libclang-20-dev llvm-20-dev bison flex libreadline-dev zlib1g-dev libicu-dev pkg-config)
         fetch() {
           sudo timeout 180 apt-get update -o Acquire::Retries=5 &&
             sudo timeout 180 apt-get install --yes --no-install-recommends --download-only -o Acquire::Retries=5 "${packages[@]}"
@@ -96,7 +98,7 @@ runs:
       id: postgresql-keys
       shell: bash
       run: |
-        prefix='postgresql-v1-${{ inputs.platform }}${{ inputs.release == 'true' && '-release' || '' }}-pg${{ inputs.postgresql }}'
+        prefix='postgresql-v1-${{ inputs.platform }}${{ inputs.platform == 'linux-x64' && '-llvm' || '' }}${{ inputs.release == 'true' && '-release' || '' }}-pg${{ inputs.postgresql }}'
         echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
         echo "ankus=$prefix-${{ hashFiles('.config/dotnet-tools.json') }}" >> "$GITHUB_OUTPUT"
 
@@ -116,7 +118,14 @@ runs:
       env:
         ANKUS_KEY: ${{ steps.postgresql-keys.outputs.ankus }}
       run: |
-        init() { dotnet ankus init ${{ inputs.release == 'true' && '--release' || '' }} --pg${{ inputs.postgresql }} download; }
+        # On Linux PostgreSQL is built with its JIT provider, so that statements compile with JIT where their plans
+        # cost enough, and the cost tests' compiled forms run; configure finds LLVM through these variables.
+        jit=()
+        if [ "$RUNNER_OS" = Linux ]; then
+          export LLVM_CONFIG=/usr/lib/llvm-20/bin/llvm-config CLANG=/usr/lib/llvm-20/bin/clang
+          jit=(--configure-flag --with-llvm)
+        fi
+        init() { dotnet ankus init ${{ inputs.release == 'true' && '--release' || '' }} "${jit[@]}" --pg${{ inputs.postgresql }} download; }
         if ! init; then
           # On Windows, ankus init builds a release from source when EDB publishes no archive of it, as for a release
           # candidate, or a release EDB hasn't packaged yet, which takes these tools. Whether it must depends on the

@@ -49,6 +49,8 @@ jobs:
     env:
       WORF_TEST_PUBLICATION: src/Worf/bin/ankus/pg${{ matrix.postgresql }}/${{ matrix.platform }}/Release
       WORF_TEST_CREATE_SUBSCRIBER: artifacts/worf-create-subscriber/${{ matrix.platform }}
+      # Linux's PostgreSQL has its JIT provider, which the cost tests check it has, so that the compiled forms run.
+      WORF_TEST_JIT: ${{ matrix.platform == 'linux-x64' && '1' || '' }}
     steps:
       - uses: actions/checkout@v7
 
