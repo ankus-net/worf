@@ -4815,10 +4815,7 @@ public sealed partial class SequenceRangeTests
                 }
 
                 await using NpgsqlCommand draw = new(string.Format(CultureInfo.InvariantCulture, statement, 100000 + i), drawing);
-                await using NpgsqlDataReader rows = await draw.ExecuteReaderAsync(token);
-                while (await rows.ReadAsync(token))
-                {
-                }
+                _ = await draw.ExecuteNonQueryAsync(token);
             }
 
             int kept = nodeA.ReadLog()[logpos..].Split('\n').Count(line => line.Contains($"[{drawing.ProcessID}]", StringComparison.Ordinal) &&
