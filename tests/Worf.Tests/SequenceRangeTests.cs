@@ -6076,6 +6076,8 @@ public sealed partial class SequenceRangeTests
         await using NpgsqlConnection without = await nodeA.OpenAsync("bare", token);
         List<string> slow = [];
         await using OneProcessor pinned = await OneProcessor.PinAsync(token);
+        await pinned.KeepAwayAsync(with.ProcessID, token);
+        await pinned.KeepAwayAsync(without.ProcessID, token);
         foreach ((string what, string statement, string column, string into) in forms)
         {
             // What worf reads of a table once, after each change to it, as the TRUNCATE before each run, weighs on a
@@ -6219,6 +6221,8 @@ public sealed partial class SequenceRangeTests
                 // turn.
                 await using NpgsqlConnection first = await nodeA.OpenAsync(Database, token);
                 await using NpgsqlConnection second = await nodeA.OpenAsync(Database, token);
+                await pinned.KeepAwayAsync(first.ProcessID, token);
+                await pinned.KeepAwayAsync(second.ProcessID, token);
                 (NpgsqlConnection withManaged, NpgsqlConnection withPlain) = attempt % 2 == 0 ? (first, second) : (second, first);
                 if (compiled)
                 {
@@ -6421,9 +6425,15 @@ public sealed partial class SequenceRangeTests
     /// inserts of a number, one-row inserts of a 30 kB text and a 4,000-row VALUES list. They took about 1.4, 2.9 and
     /// 1.5 times as long, as the guard wrote out the plan of each statement it hadn't seen, the long value or list in
     /// it, to find its calls of nextval, which it now reads from the plan's nodes. Each form runs in sessions of its
-    /// own, in each database in turn, the same new statements in both, and its fastest of eight rounds counts, after
-    /// two that warm the sessions up, measured again, four times at most, before it counts as slow. The test runs
-    /// alone, as other tests' load hides the difference, and on every version, as plans differ by version.
+    /// own, in each database in turn, the same new statements in both, a round's statements sent at once, each its own
+    /// transaction, and the median of its eight rounds, each in worf's database against the other's beside it, counts,
+    /// after two that warm the sessions up. A form is measured again in sessions opened the other way round, four times
+    /// at most, before it counts as slow. The test's threads stay on one processor as it measures, as OneProcessor says.
+    /// Commits don't wait for the disk. The fastest round counted before, of statements sent one at a time whose
+    /// commits did: on a CI macOS runner the one-row INSERTs of a number took 1.22 times as long, and on Windows the
+    /// 30 kB texts measured 0.94 to 1.11 from one run to the next, where on Linux both take the same instructions in
+    /// both databases. The test runs alone, as other tests' load hides the difference, and on every version, as plans
+    /// differ by version.
     /// </summary>
     /// <returns>The test.</returns>
     [TestMethod]
@@ -6432,7 +6442,7 @@ public sealed partial class SequenceRangeTests
     public async Task InsertsWithTheirValuesWrittenInCostWhatTheyDoWithoutWorf()
     {
         CancellationToken token = TestContext.CancellationToken;
-        await using TestNode nodeA = await StartNodeAsync("node_a", token);
+        await using TestNode nodeA = await StartNodeAsync("node_a", token, NoCommitWait);
         const string Tables = "CREATE SEQUENCE s1; CREATE TABLE dt (id bigint DEFAULT nextval('s1'), v bigint, note text)";
         _ = await nodeA.SafePsqlAsync(Database, $"""
             {Tables};
@@ -6454,29 +6464,42 @@ public sealed partial class SequenceRangeTests
         ];
         long next = 0;
         List<string> slow = [];
+        await using OneProcessor pinned = await OneProcessor.PinAsync(token);
         foreach ((string what, Func<long, string[]> statements) in forms)
         {
             TimeSpan managed = TimeSpan.MaxValue;
             TimeSpan own = TimeSpan.MaxValue;
-            for (int attempt = 0; attempt < 5 && (attempt == 0 || managed >= own * 1.1); attempt++)
+            List<double> paired = [];
+            (long Managed, long Own) used = (0, 0);
+            for (int attempt = 0; attempt < 5 && (attempt == 0 || Median(paired) >= 1.1); attempt++)
             {
-                await using NpgsqlConnection withWorf = await nodeA.OpenAsync(Database, token);
-                await using NpgsqlConnection without = await nodeA.OpenAsync("bare", token);
+                // The sessions open in turns, so that where the host runs the session it starts first falls to each side in
+                // turn.
+                string[] databases = attempt % 2 == 0 ? [Database, "bare"] : ["bare", Database];
+                await using NpgsqlConnection first = await nodeA.OpenAsync(databases[0], token);
+                await using NpgsqlConnection second = await nodeA.OpenAsync(databases[1], token);
+                await pinned.KeepAwayAsync(first.ProcessID, token);
+                await pinned.KeepAwayAsync(second.ProcessID, token);
+                (NpgsqlConnection withWorf, NpgsqlConnection without) = attempt % 2 == 0 ? (first, second) : (second, first);
                 (NpgsqlConnection Connection, bool Managed)[] runs = [(withWorf, true), (without, false)];
+                (long managedFrom, long ownFrom) = (BackendCpu.Read(withWorf.ProcessID), BackendCpu.Read(without.ProcessID));
                 for (int round = 0; round < 10; round++)
                 {
                     string[] texts = statements(next);
                     next += 10000;
+                    Dictionary<bool, TimeSpan> took = [];
                     foreach ((NpgsqlConnection connection, bool isManaged) in round % 2 == 0 ? runs : [.. runs.Reverse()])
                     {
-                        Stopwatch timing = Stopwatch.StartNew();
+                        await using NpgsqlBatch batch = new(connection) { EnableErrorBarriers = true, Timeout = 120 };
                         foreach (string text in texts)
                         {
-                            await using NpgsqlCommand run = new(text, connection) { CommandTimeout = 120 };
-                            _ = await run.ExecuteNonQueryAsync(token);
+                            batch.BatchCommands.Add(new NpgsqlBatchCommand(text));
                         }
 
+                        Stopwatch timing = Stopwatch.StartNew();
+                        _ = await batch.ExecuteNonQueryAsync(token);
                         timing.Stop();
+                        took[isManaged] = timing.Elapsed;
                         if (round >= 2 && isManaged && timing.Elapsed < managed)
                         {
                             managed = timing.Elapsed;
@@ -6486,16 +6509,26 @@ public sealed partial class SequenceRangeTests
                             own = timing.Elapsed;
                         }
                     }
+
+                    if (round >= 2)
+                    {
+                        paired.Add(took[true].TotalMilliseconds / took[false].TotalMilliseconds);
+                    }
                 }
+
+                used = (used.Managed + BackendCpu.Read(withWorf.ProcessID) - managedFrom, used.Own + BackendCpu.Read(without.ProcessID) - ownFrom);
             }
 
-            if (managed >= own * 1.1)
+            TestContext.WriteLine($"{what}: fastest {managed.TotalMilliseconds:F3} ms in worf's database, {own.TotalMilliseconds:F3} ms without worf, " +
+                $"median of the paired rounds {Median(paired):F3}");
+            if (Median(paired) >= 1.1)
             {
-                slow.Add($"{what} took {managed}, against {own} without worf");
+                slow.Add($"{what}, whose paired rounds took {Median(paired):F3} times as long as without worf (fastest {managed}, against {own}), " +
+                    $"and its server {(double)used.Managed / Math.Max(used.Own, 1):F3} times the CPU");
             }
         }
 
-        Assert.IsEmpty(slow, $"the inserts, the fastest round of each, that took too long: {string.Join("; ", slow)}");
+        Assert.IsEmpty(slow, $"the inserts whose paired rounds took too long: {string.Join("; ", slow)}");
     }
 
     /// <summary>
@@ -6568,6 +6601,7 @@ public sealed partial class SequenceRangeTests
                     foreach ((_, string database, _) in runs)
                     {
                         sessions.Add(await nodeA.OpenAsync(database, token));
+                        await pinned.KeepAwayAsync(sessions[^1].ProcessID, token);
                     }
 
                     for (int round = 0; round < 10; round++)
@@ -10239,6 +10273,7 @@ public sealed partial class SequenceRangeTests
         }
 
         HashSet<string> before = await InsertIdsAsync("before");
+        string drawnTo = await nodeB.SafePsqlAsync(Database, "SELECT pg_current_wal_lsn()::text", token);
         if (written)
         {
             _ = await nodeB.SafePsqlAsync(Database, "CREATE TABLE written_segment AS SELECT g, repeat('x', 100) AS v FROM generate_series(1, 200000) g", token);
@@ -10248,6 +10283,17 @@ public sealed partial class SequenceRangeTests
         }
 
         await HearFromBAsync("after its draws");
+
+        // Where node_a stops and nothing holds the range row, its tables record node_b's position past the draws first:
+        // node_a hears a report as its call takes it in, before the call commits, so a call stopped with node_a could
+        // leave the tables at the position before the draws, which node_b's restored start doesn't go back past.
+        if (kind is "restarted" or "plain" or "twice")
+        {
+            Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, $"""
+                SELECT greatest(coalesce(wal_lsn, '0/0'), coalesce(reply_lsn, '0/0')) >= '{drawnTo}'
+                FROM worf.sequence_range_node WHERE seqoid = 't_id_seq'::regclass AND node_name = 'node_b'
+                """, token), "node_a's tables recording node_b's position past its draws");
+        }
 
         // node_a stops and starts again only once node_b is restored, so that its shared memory forgets what node_b's
         // messages told it; the open transaction ends with it, and the prepared one holds on.
