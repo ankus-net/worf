@@ -51,8 +51,6 @@ internal static unsafe partial class Executor
     private static DropBehavior s_lastDropBehavior = DropBehavior.DROP_RESTRICT;
     private static bool s_droppingWorfObj;
     private static object_access_hook_type s_nextObjectAccessHook;
-    // DatabaseRelationId, the oid of pg_database.
-    private const uint DatabaseRelationId = 1262;
 
     private static ProcessUtility_hook_type s_nextProcessUtilityHook;
     private static bool s_singleUserStartNoted;
@@ -63,6 +61,22 @@ internal static unsafe partial class Executor
     private static amvalidate_function s_nextNeedsFmgrHook;
     private static fmgr_hook_type s_nextFmgrHook;
     private static bool s_installed;
+
+#if ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17
+    // EXTENSIONOID, the id of the catalog cache of extensions, which only PostgreSQL 19's bindings name.
+    private const int ExtensionCacheId = 83;
+#elif ANKUS_PG18
+    private const int ExtensionCacheId = 28;
+#endif
+
+    // Whether this backend's database has no worf, so that worf's executor, object access and fmgr hooks stand aside,
+    // whether it has looked since the hooks last took part, the hooks it took out of PostgreSQL's chains, one bit each,
+    // whether it watches the catalog of extensions, and how deep it is in a CREATE or ALTER EXTENSION, which keeps them.
+    private static bool s_standingAside;
+    private static bool s_databaseChecked;
+    private static int s_hooksOut;
+    private static bool s_watchingExtensions;
+    private static int s_changingExtension;
 
     /// <summary>
     /// Gets the tables truncated by the current statement.
@@ -95,6 +109,9 @@ internal static unsafe partial class Executor
 
     [PgNativeCallback(nameof(WorfFmgrHook))]
     private static partial fmgr_hook_type FmgrHookCallback { get; }
+
+    [PgNativeCallback(nameof(ExtensionsChanged))]
+    private static partial SyscacheCallbackFunction ExtensionsCallback { get; }
 
     /// <summary>
     /// Creates the executor state for one relation, as a query that reads or writes it would.
@@ -241,6 +258,145 @@ internal static unsafe partial class Executor
             : FmgrHookCallback;
         s_installed = true;
     }
+
+    // The hooks a backend takes out of PostgreSQL's chains where its database has no worf, one bit each.
+    private const int StartOut = 1;
+    private const int RunOut = 2;
+    private const int FinishOut = 4;
+    private const int EndOut = 8;
+    private const int AccessOut = 16;
+    private const int NeedsFmgrOut = 32;
+
+    /// <summary>
+    /// Has worf's executor, object access and fmgr hooks stand aside in a backend whose database has no worf, as its first
+    /// statement starts, so that its statements cost what they cost on a server that doesn't load worf: each hook that
+    /// leads its chain leaves it, and one that another library put after it, which calls worf's, passes the call on at
+    /// once. Each worf hook into PostgreSQL's executor called back through Ankus, which readies each call for an
+    /// error, and a short statement cost 1.3 to 1.6 times as much, a PL/pgSQL loop's 2.45 to 2.65 times. The fmgr hook
+    /// stays, which PostgreSQL calls only for the functions the check, now out, asked for it for, and so does the hook
+    /// for utility statements, as CREATE EXTENSION takes the others back, as does a change to the catalog of extensions
+    /// that another session makes, through a catalog cache callback. A single-user server keeps them, as worf notes its
+    /// start whatever the database.
+    /// </summary>
+    private static void StandAsideWithoutWorf()
+    {
+        s_databaseChecked = true;
+        if (!NativeGlobals.IsUnderPostmaster || s_changingExtension > 0 ||
+            NativeMethods.get_extension_oid(Worf.PStrDup(Worf.ExtensionName), true) != 0)
+        {
+            return;
+        }
+
+        if (!s_watchingExtensions)
+        {
+#if ANKUS_PG19
+            NativeMethods.CacheRegisterSyscacheCallback(SysCacheIdentifier.EXTENSIONOID, ExtensionsCallback, 0);
+#else
+            NativeMethods.CacheRegisterSyscacheCallback(ExtensionCacheId, ExtensionsCallback, 0);
+#endif
+            s_watchingExtensions = true;
+        }
+
+        s_standingAside = true;
+        if (NativeGlobals.ExecutorStart_hook.DangerousGetAddress() == ExecutorStartCallback.DangerousGetAddress())
+        {
+            NativeGlobals.ExecutorStart_hook = s_nextExecutorStartHook;
+            s_hooksOut |= StartOut;
+        }
+
+        if (NativeGlobals.ExecutorRun_hook.DangerousGetAddress() == ExecutorRunCallback.DangerousGetAddress())
+        {
+            NativeGlobals.ExecutorRun_hook = s_nextExecutorRunHook;
+            s_hooksOut |= RunOut;
+        }
+
+        if (NativeGlobals.ExecutorFinish_hook.DangerousGetAddress() == ExecutorFinishCallback.DangerousGetAddress())
+        {
+            NativeGlobals.ExecutorFinish_hook = s_nextExecutorFinishHook;
+            s_hooksOut |= FinishOut;
+        }
+
+        if (NativeGlobals.ExecutorEnd_hook.DangerousGetAddress() == ExecutorEndCallback.DangerousGetAddress())
+        {
+            NativeGlobals.ExecutorEnd_hook = s_nextExecutorEndHook;
+            s_hooksOut |= EndOut;
+        }
+
+        if (NativeGlobals.object_access_hook.DangerousGetAddress() == ObjectAccessCallback.DangerousGetAddress())
+        {
+            NativeGlobals.object_access_hook = s_nextObjectAccessHook;
+            s_hooksOut |= AccessOut;
+        }
+
+        if (NativeGlobals.needs_fmgr_hook.DangerousGetAddress() == NeedsFmgrHookCallback.DangerousGetAddress())
+        {
+            NativeGlobals.needs_fmgr_hook = s_nextNeedsFmgrHook;
+            s_hooksOut |= NeedsFmgrOut;
+        }
+
+    }
+
+    /// <summary>
+    /// Puts worf's hooks back where they stood aside, each first in its chain again, before what another library put
+    /// there since, so that the next statement looks at the database again. The guard goes by each statement's own
+    /// query descriptor, so a statement already running, which worf's hooks didn't see start, passes through them.
+    /// </summary>
+    private static void TakeHooksBack()
+    {
+        s_databaseChecked = false;
+        if (!s_standingAside)
+        {
+            return;
+        }
+
+        s_standingAside = false;
+        if ((s_hooksOut & StartOut) != 0)
+        {
+            s_nextExecutorStartHook = NativeGlobals.ExecutorStart_hook;
+            NativeGlobals.ExecutorStart_hook = ExecutorStartCallback;
+        }
+
+        if ((s_hooksOut & RunOut) != 0)
+        {
+            s_nextExecutorRunHook = NativeGlobals.ExecutorRun_hook;
+            NativeGlobals.ExecutorRun_hook = ExecutorRunCallback;
+        }
+
+        if ((s_hooksOut & FinishOut) != 0)
+        {
+            s_nextExecutorFinishHook = NativeGlobals.ExecutorFinish_hook;
+            NativeGlobals.ExecutorFinish_hook = ExecutorFinishCallback;
+        }
+
+        if ((s_hooksOut & EndOut) != 0)
+        {
+            s_nextExecutorEndHook = NativeGlobals.ExecutorEnd_hook;
+            NativeGlobals.ExecutorEnd_hook = ExecutorEndCallback;
+        }
+
+        if ((s_hooksOut & AccessOut) != 0)
+        {
+            s_nextObjectAccessHook = NativeGlobals.object_access_hook;
+            NativeGlobals.object_access_hook = ObjectAccessCallback;
+        }
+
+        if ((s_hooksOut & NeedsFmgrOut) != 0)
+        {
+            s_nextNeedsFmgrHook = NativeGlobals.needs_fmgr_hook;
+            NativeGlobals.needs_fmgr_hook = NeedsFmgrHookCallback;
+        }
+
+        s_hooksOut = 0;
+    }
+
+    /// <summary>
+    /// Takes worf's hooks back once the catalog of extensions changes, as worf may have been created in the database.
+    /// </summary>
+#if ANKUS_PG19
+    private static void ExtensionsChanged(ulong arg, SysCacheIdentifier cacheid, uint hashvalue) => TakeHooksBack();
+#else
+    private static void ExtensionsChanged(ulong arg, int cacheid, uint hashvalue) => TakeHooksBack();
+#endif
 
     private static void WorfStartTruncate() => TruncatedTables.Clear();
 
@@ -476,6 +632,18 @@ internal static unsafe partial class Executor
             SequenceRangeGuard.CountCommand(1);
         }
 
+        // CREATE and ALTER EXTENSION take worf's hooks back where they stood aside, and keep them through the statement,
+        // as worf may be what they create. A database dropped, which may have worf where this one doesn't, has its
+        // sequences give up their change counters once the drop commits, as a dropped sequence gives up its own, so that
+        // the sequences of the other databases have counters of their own.
+        bool changingExtension = parsetree->type is NodeTag.T_CreateExtensionStmt or NodeTag.T_AlterExtensionStmt;
+        if (changingExtension)
+        {
+            TakeHooksBack();
+            s_changingExtension++;
+        }
+
+        uint droppedDatabase = parsetree->type == NodeTag.T_DropdbStmt ? NativeMethods.get_database_oid(((DropdbStmt*)parsetree)->dbname, true) : 0;
         try
         {
             if (!s_nextProcessUtilityHook.IsNull)
@@ -506,6 +674,10 @@ internal static unsafe partial class Executor
             if (parsetree->type == NodeTag.T_DropdbStmt)
             {
                 Worker.WakeSupervisor();
+                if (droppedDatabase != 0)
+                {
+                    _ = PgTransaction.RegisterCallback(PgTransactionEvent.Commit, () => SequenceRangeTouches.FreeDatabase(droppedDatabase));
+                }
             }
             else if (parsetree->type == NodeTag.T_CreateExtensionStmt &&
                 Worf.FromServer(((CreateExtensionStmt*)parsetree)->extname) == Worf.ExtensionName)
@@ -521,6 +693,11 @@ internal static unsafe partial class Executor
         {
             // What worf only notes goes first, and the rest goes whatever fails before it: a cancellation stays pending
             // until the statement ends, and fails every call into PostgreSQL meanwhile.
+            if (changingExtension)
+            {
+                s_changingExtension--;
+            }
+
             if (command)
             {
                 SequenceRangeGuard.CountCommand(-1);
@@ -610,6 +787,11 @@ internal static unsafe partial class Executor
             s_nextObjectAccessHook.Invoke(access, classId, objectId, subId, arg);
         }
 
+        if (s_standingAside)
+        {
+            return;
+        }
+
         TemporaryObjectUse.NoteObjectAccess(access, classId, objectId, subId);
 
         // A call of nextval is about to run, as its expression starts.
@@ -636,14 +818,6 @@ internal static unsafe partial class Executor
             if (classId == Dependency.RelationRelationId && subId == 0)
             {
                 LocalIndex.NoteDropped(objectId, (dropflags & PerformDeletionInternal) != 0, (dropflags & PerformDeletionConcurrently) != 0);
-            }
-
-            // A dropped database's sequences give up their change counters once the drop commits, as a dropped sequence
-            // gives up its own, so that the sequences of the other databases have counters of their own.
-            if (classId == DatabaseRelationId && subId == 0)
-            {
-                uint dropped = objectId;
-                _ = PgTransaction.RegisterCallback(PgTransactionEvent.Commit, () => SequenceRangeTouches.FreeDatabase(dropped));
             }
 
             // No need to check for internal deletions.
@@ -729,6 +903,25 @@ internal static unsafe partial class Executor
 
     private static void WorfExecutorStart(QueryDesc* queryDesc, int eflags)
     {
+        if (!s_databaseChecked)
+        {
+            StandAsideWithoutWorf();
+        }
+
+        if (s_standingAside)
+        {
+            if (!s_nextExecutorStartHook.IsNull)
+            {
+                s_nextExecutorStartHook.Invoke(queryDesc, eflags);
+            }
+            else
+            {
+                NativeMethods.standard_ExecutorStart(queryDesc, eflags);
+            }
+
+            return;
+        }
+
         if (s_hookFailure is { } failure)
         {
             s_hookFailure = null;
@@ -803,6 +996,28 @@ internal static unsafe partial class Executor
     private static void WorfExecutorRun(QueryDesc* queryDesc, ScanDirection direction, ulong count)
 #endif
     {
+        if (s_standingAside)
+        {
+            if (!s_nextExecutorRunHook.IsNull)
+            {
+#if ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17
+                s_nextExecutorRunHook.Invoke(queryDesc, direction, count, executeOnce);
+#else
+                s_nextExecutorRunHook.Invoke(queryDesc, direction, count);
+#endif
+            }
+            else
+            {
+#if ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17
+                NativeMethods.standard_ExecutorRun(queryDesc, direction, count, executeOnce);
+#else
+                NativeMethods.standard_ExecutorRun(queryDesc, direction, count);
+#endif
+            }
+
+            return;
+        }
+
         // A statement starts expressions as it runs, as a VALUES row's, a CHECK's or those of a partition taking a row,
         // but for an INSERT of one row that goes by what the guard kept of it, which starts none the guard reads.
         bool settled = SequenceRangeGuard.RunsSettled((nint)queryDesc);
@@ -852,6 +1067,20 @@ internal static unsafe partial class Executor
 
     private static void WorfExecutorFinish(QueryDesc* queryDesc)
     {
+        if (s_standingAside)
+        {
+            if (!s_nextExecutorFinishHook.IsNull)
+            {
+                s_nextExecutorFinishHook.Invoke(queryDesc);
+            }
+            else
+            {
+                NativeMethods.standard_ExecutorFinish(queryDesc);
+            }
+
+            return;
+        }
+
         // A data-modifying WITH that the statement didn't read to its end writes the rest of its rows as it finishes.
         bool settled = SequenceRangeGuard.RunsSettled((nint)queryDesc);
         bool starting = !settled && SequenceRangeGuard.StartingRun(queryDesc);
@@ -886,7 +1115,11 @@ internal static unsafe partial class Executor
 
     private static void WorfExecutorEnd(QueryDesc* queryDesc)
     {
-        SequenceRangeGuard.EndStatement(queryDesc);
+        if (!s_standingAside)
+        {
+            SequenceRangeGuard.EndStatement(queryDesc);
+        }
+
 
         if (!s_nextExecutorEndHook.IsNull)
         {
@@ -917,6 +1150,11 @@ internal static unsafe partial class Executor
     /// </summary>
     private static bool WorfNeedsFmgrHook(uint fnOid)
     {
+        if (s_standingAside)
+        {
+            return !s_nextNeedsFmgrHook.IsNull && s_nextNeedsFmgrHook.Invoke(fnOid);
+        }
+
         if (SequenceRangeGuard.ReadingHookedCall)
         {
             return true;

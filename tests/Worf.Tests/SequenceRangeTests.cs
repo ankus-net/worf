@@ -4772,6 +4772,67 @@ public sealed partial class SequenceRangeTests
     }
 
     /// <summary>
+    /// Statements with a new text each time, sent one after another, which PostgreSQL gives each the memory of the one
+    /// two before it, are kept by their plan's shape after another session changes a table, as before it: the guard
+    /// keeps a statement again once a change to a table makes it read the plan, and the statement two after it then has
+    /// that statement's plan, plan tree and text at the same places. The guard went by the places alone, found the text
+    /// changed and read every second statement's plan again from then on, which took an INSERT of two rows that draw
+    /// 1.35 times as long, and one into a wider column 1.83 times, on CI's Linux 18. Of 30 statements of each form, with
+    /// an ANALYZE of their table after the fourth, node_a logs keeping one twice at most, where the guard that went by
+    /// the places kept 14 of them.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [TestMethod]
+    public async Task StatementsInTheMemoryOfOneKeptAreKeptByShape()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using TestNode nodeA = await StartNodeAsync("node_a", token, "log_min_messages = debug1");
+        _ = await nodeA.SafePsqlAsync(Database, """
+            CREATE SEQUENCE s1; CREATE TABLE dt (id bigint DEFAULT nextval('s1'), v int);
+            SELECT worf.enable_sequence_range('s1', participants := '{}', range_size := 100000);
+            """, token);
+        Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT state = 'active' FROM worf.sequence_ranges WHERE sequence = 's1'::regclass", token),
+            "node_a drawing from a block of s1");
+        (string What, string Statement)[] forms =
+        [
+            ("an INSERT of two rows that draw", "INSERT INTO dt (id, v) SELECT nextval('s1'), {0} FROM generate_series(1, 2)"),
+            ("a SELECT of two draws", "SELECT nextval('s1'), {0} FROM generate_series(1, 2)"),
+            ("an INSERT of two rows whose default draws", "INSERT INTO dt (v) SELECT {0} FROM generate_series(1, 2)"),
+            ("a one-row INSERT whose default draws", "INSERT INTO dt (v) VALUES ({0})"),
+        ];
+        await using NpgsqlConnection changing = await nodeA.OpenAsync(Database, token);
+        List<string> rekept = [];
+        foreach ((string what, string statement) in forms)
+        {
+            await using NpgsqlConnection drawing = await nodeA.OpenAsync(Database, token);
+            await ExecuteAsync(drawing, "SET jit = off", token);
+            int logpos = nodeA.ReadLog().Length;
+            for (int i = 0; i < 30; i++)
+            {
+                if (i == 4)
+                {
+                    await ExecuteAsync(changing, "ANALYZE dt", token);
+                }
+
+                await using NpgsqlCommand draw = new(string.Format(CultureInfo.InvariantCulture, statement, 100000 + i), drawing);
+                await using NpgsqlDataReader rows = await draw.ExecuteReaderAsync(token);
+                while (await rows.ReadAsync(token))
+                {
+                }
+            }
+
+            int kept = nodeA.ReadLog()[logpos..].Split('\n').Count(line => line.Contains($"[{drawing.ProcessID}]", StringComparison.Ordinal) &&
+                line.Contains("kept a statement's draws to run it again", StringComparison.Ordinal));
+            if (kept is < 1 or > 2)
+            {
+                rekept.Add($"{what}, kept {kept} times");
+            }
+        }
+
+        Assert.IsEmpty(rekept, $"the statements not kept once before the table changed and once after it in 30: {string.Join("; ", rekept)}");
+    }
+
+    /// <summary>
     /// A node cut off from the allocator takes blocks from its reserve that fit in it: a smallserial's reserve, which
     /// holds fewer values than its largest block, still gives node_b blocks while node_a is down (2151).
     /// </summary>
@@ -6003,7 +6064,8 @@ public sealed partial class SequenceRangeTests
 
     /// <summary>
     /// Writes into a table whose default draws from a managed sequence cost what they cost over a plain one (2901),
-    /// and a default that draws from a plain sequence costs what it costs in a database without worf (2902): for a
+    /// and a default that draws from a plain sequence costs what it costs in a database where worf manages no
+    /// sequence, as <see cref="WorfWithoutSequences"/> says (2902): for a
     /// column with a default, an identity column, a partitioned table and a table with a row trigger before its
     /// inserts, an INSERT ... SELECT and a COPY of 20,000 rows and 1,000 single-row inserts in a PL/pgSQL loop, and
     /// for a MERGE that inserts 20,000 rows and an insert ON CONFLICT DO UPDATE of as many, each takes less than
@@ -6048,7 +6110,7 @@ public sealed partial class SequenceRangeTests
             SELECT worf.enable_sequence_range('identified_s1_id_seq', participants := '{"{}"}', range_size := 100000000);
             """, token);
         _ = await nodeA.SafePsqlAsync(Database, "CREATE DATABASE bare", token);
-        _ = await nodeA.SafePsqlAsync("bare", $"CREATE SEQUENCE plain_s; {Kept} {Tables("plain_s")}", token);
+        _ = await nodeA.SafePsqlAsync("bare", $"{WorfWithoutSequences} CREATE SEQUENCE plain_s; {Kept} {Tables("plain_s")}", token);
         Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT bool_and(state = 'active') FROM worf.sequence_ranges", token),
             "node_a drawing from a block of each sequence");
         string file = Path.Join(nodeA.Cluster.DataDirectory, "written_rows.txt");
@@ -6354,6 +6416,15 @@ public sealed partial class SequenceRangeTests
     // of the statements a cost test compares.
     private const string NoCommitWait = "synchronous_commit = off";
 
+    // Creates worf in a cost test's database that the guard's cost is measured against, which has no managed sequence,
+    // so that its statements pay worf's hooks, as every statement in worf's database does, drawing or not. In a
+    // database without worf, worf's hooks stand aside, and its statements cost what they cost on a server that doesn't
+    // load worf (3400); against that, a SELECT nextval with a new text each time in worf's database took 1.34 times as
+    // long, over a managed sequence and over a plain one alike, and a PL/pgSQL loop of 1,000 single-row inserts 3.5
+    // times. That cost, four calls through Ankus a statement, is worf's in its own database, and these tests measure
+    // what the guard adds to it, as they did while the database without worf paid it too.
+    private const string WorfWithoutSequences = "CREATE EXTENSION worf;";
+
     // The middle of a cost test's ratios of paired rounds, the mean of the two in the middle for an even count, or 1
     // for none. A host that slows and speeds up as it runs, as CI's do, slows both rounds of a pair alike, where the
     // fastest round of each side may fall in different moments: on a macOS runner, forms that cost the same measured
@@ -6392,7 +6463,8 @@ public sealed partial class SequenceRangeTests
 
     /// <summary>
     /// INSERTs with their values written in, so that each statement's text is new, into a table whose default draws
-    /// from a managed sequence, cost what they cost in a database without worf, less than 1.1 times as long: one-row
+    /// from a managed sequence, cost what they cost in a database where worf manages no sequence, as
+    /// <see cref="WorfWithoutSequences"/> says, less than 1.1 times as long: one-row
     /// inserts of a number, one-row inserts of a 30 kB text and a 4,000-row VALUES list. They took about 1.4, 2.9 and
     /// 1.5 times as long, as the guard wrote out the plan of each statement it hadn't seen, the long value or list in
     /// it, to find its calls of nextval, which it now reads from the plan's nodes. Each form runs in sessions of its
@@ -6420,7 +6492,7 @@ public sealed partial class SequenceRangeTests
             SELECT worf.enable_sequence_range('s1', participants := '{"{}"}', range_size := 100000000);
             """, token);
         _ = await nodeA.SafePsqlAsync(Database, "CREATE DATABASE bare", token);
-        _ = await nodeA.SafePsqlAsync("bare", Tables, token);
+        _ = await nodeA.SafePsqlAsync("bare", $"{WorfWithoutSequences} {Tables}", token);
         Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT bool_and(state = 'active') FROM worf.sequence_ranges", token),
             "node_a drawing from a block of s1");
         string padding = new('x', 30000);
@@ -6508,19 +6580,26 @@ public sealed partial class SequenceRangeTests
     }
 
     /// <summary>
-    /// Statements that draw once a row cost what they cost in a database without worf, less than 1.1 times as long,
-    /// over a managed sequence and over a plain one. With a text the session hasn't sent before, each time: SELECT
+    /// Statements that draw once a row cost what they cost in a database where worf manages no sequence, as
+    /// <see cref="WorfWithoutSequences"/> says, less than 1.1 times as long, over a managed sequence and over a plain
+    /// one. With a text the session hasn't sent before, each time: SELECT
     /// nextval, and SELECTs of 2 and of 100 draws, sent 500 and 100 times, and INSERTs of two rows that draw, sent 500
     /// times, into a column of the value's type and into a wider one, whose conversion a scan of the SELECT makes. They
     /// took up to twice as long (3300, 3302): the guard wrote out each new statement's plan to find its calls of nextval,
     /// and checked each row of the INSERT into the wider column, as it didn't see the scan pass the draws on. And
     /// PL/pgSQL loops of 1,000 draws, sent three times, that assign each draw to a variable, select it into one, or
     /// PERFORM it, which took 1.1 to 1.4 times as long (3301, 3302): each statement's draw counted itself in a call into
-    /// worf, or the guard read each plain statement's plan as it started. Each form runs in sessions of its own, in turn,
+    /// worf, or the guard read each plain statement's plan as it started. And nine aggregates beside a draw over
+    /// 2,000,000 rows, not compiled, which over the plain sequence took 1.23 to 1.25 times as long on the reviewer's
+    /// PostgreSQL 17.12 (3302), where on this host they take the same cycles and instructions a row in all three
+    /// databases, on PGDG's 17.12 and a source build alike. Each form runs in sessions of its own, in turn,
     /// a round's commands sent at once, and the median of its eight rounds, each over a sequence against the database
     /// without worf's beside it, counts, after two that warm the sessions up, measured again in new sessions, four times
     /// at most, before it counts as slow. The test's threads stay on one processor as it measures, as OneProcessor says.
-    /// Commits don't wait for the disk.
+    /// Commits don't wait for the disk. The sessions don't compile with JIT, which CommandsThatDrawOnceCostWhatPlainOnesDo
+    /// measures: with a run's JIT costs at 0, PostgreSQL compiled each new text over the plain sequence and without worf,
+    /// 2.9 ms a SELECT nextval, as it doesn't over a managed one, whose cheap plan the guard keeps interpreted, and the
+    /// test ran out of its 6 minutes (3405).
     /// The test runs alone, as other tests' load hides the difference, and on every version, as plans differ by version.
     /// </summary>
     /// <returns>The test.</returns>
@@ -6538,7 +6617,7 @@ public sealed partial class SequenceRangeTests
             SELECT worf.enable_sequence_range('s1', participants := '{"{}"}', range_size := 100000000);
             """, token);
         _ = await nodeA.SafePsqlAsync(Database, "CREATE DATABASE bare", token);
-        _ = await nodeA.SafePsqlAsync("bare", Table("plain_s"), token);
+        _ = await nodeA.SafePsqlAsync("bare", $"{WorfWithoutSequences} {Table("plain_s")}", token);
         Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT bool_and(state = 'active') FROM worf.sequence_ranges", token),
             "node_a drawing from a block of s1");
         const string Loop = "DO $$ DECLARE x bigint; BEGIN FOR i IN 1..1000 LOOP {1}; END LOOP; END $$";
@@ -6553,6 +6632,9 @@ public sealed partial class SequenceRangeTests
             ("a PL/pgSQL loop that assigns 1,000 draws", Loop.Replace("{1}", "x := nextval('{0}')", StringComparison.Ordinal), 3),
             ("a PL/pgSQL loop that selects 1,000 draws into a variable", Loop.Replace("{1}", "SELECT nextval('{0}') INTO x", StringComparison.Ordinal), 3),
             ("a PL/pgSQL loop that performs 1,000 draws", Loop.Replace("{1}", "PERFORM nextval('{0}')", StringComparison.Ordinal), 3),
+            ("nine aggregates beside a draw, over 2,000,000 rows, not compiled",
+                "SELECT count(nextval('{0}')), sum(g), sum(g * 2), sum(g % 7), avg(g), max(g), min(g), sum((g * g) % 13), bit_or(g) FROM generate_series(1::bigint, 2000000) g",
+                1),
         ];
         (string Name, string Database, string Sequence)[] runs = [("managed", Database, "s1"), ("plain", Database, "plain_s"), ("without worf", "bare", "plain_s")];
         long next = 0;
@@ -6581,6 +6663,7 @@ public sealed partial class SequenceRangeTests
                     {
                         sessions.Add(await nodeA.OpenAsync(database, token));
                         await pinned.KeepAwayAsync(sessions[^1].ProcessID, token);
+                        await ExecuteAsync(sessions[^1], "SET jit = off", token);
                     }
 
                     for (int round = 0; round < 10; round++)
@@ -6793,7 +6876,8 @@ public sealed partial class SequenceRangeTests
     /// <summary>
     /// The rows of a VALUES list that call nextval cost what they cost in a database without worf (2802): a list of
     /// 5,000 rows over a plain sequence, in a database with worf and a managed sequence, takes less than 1.3 times what
-    /// it takes in a database of the same server that has neither, where it took 1.6 times. worf read the whole list's
+    /// it takes in a database of the same server where worf manages no sequence, as <see cref="WorfWithoutSequences"/>
+    /// says, where it took 1.6 times. worf read the whole list's
     /// text, to tell the sequences its calls name, and worked out each call's start anew. Each database's fastest 8 of 12
     /// runs count, and the test runs alone, as other tests' load hides the difference.
     /// </summary>
@@ -6809,7 +6893,7 @@ public sealed partial class SequenceRangeTests
             SELECT worf.enable_sequence_range('s1', participants := '{}', range_size := 100000000);
             """, token);
         _ = await nodeA.SafePsqlAsync(Database, "CREATE DATABASE bare", token);
-        _ = await nodeA.SafePsqlAsync("bare", "CREATE SEQUENCE plain_s", token);
+        _ = await nodeA.SafePsqlAsync("bare", $"{WorfWithoutSequences} CREATE SEQUENCE plain_s", token);
         Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT state = 'active' FROM worf.sequence_ranges WHERE sequence = 's1'::regclass", token),
             "node_a drawing from a block of s1");
         string list = $"SELECT count(*) FROM (VALUES {string.Join(", ", Enumerable.Repeat("(nextval('plain_s'))", 5000))}) q";
