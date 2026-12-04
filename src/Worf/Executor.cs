@@ -1120,7 +1120,6 @@ internal static unsafe partial class Executor
             SequenceRangeGuard.EndStatement(queryDesc);
         }
 
-
         if (!s_nextExecutorEndHook.IsNull)
         {
             s_nextExecutorEndHook.Invoke(queryDesc);
