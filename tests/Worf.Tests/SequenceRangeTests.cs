@@ -6088,6 +6088,7 @@ public sealed partial class SequenceRangeTests
                 ? [(with, $"{column}_s1", "managed"), (with, $"{column}_plain_s", "plain"), (without, $"{column}_plain_s", "bare")]
                 : [(with, $"{column}_s1", "managed"), (with, $"{column}_plain_s", "plain")];
             Dictionary<string, TimeSpan> fastest = runs.ToDictionary(run => run.Name, _ => TimeSpan.MaxValue);
+            Dictionary<string, BackendUse> used = runs.ToDictionary(run => run.Name, _ => default(BackendUse));
             List<double> managedPairs = [];
             List<double> plainPairs = [];
             bool Slow() => Median(managedPairs) >= 1.1 || (single && Median(plainPairs) >= 1.3);
@@ -6100,9 +6101,11 @@ public sealed partial class SequenceRangeTests
                     {
                         await using (NpgsqlCommand run = new(statement.Replace("{0}", table, StringComparison.Ordinal), connection) { CommandTimeout = 120 })
                         {
+                            BackendUse before = BackendUse.Read(connection.ProcessID);
                             Stopwatch timing = Stopwatch.StartNew();
                             _ = await run.ExecuteNonQueryAsync(token);
                             timing.Stop();
+                            used[name] += i >= 2 ? BackendUse.Read(connection.ProcessID) - before : default;
                             took[name] = timing.Elapsed;
                             if (i >= 2 && timing.Elapsed < fastest[name])
                             {
@@ -6125,17 +6128,20 @@ public sealed partial class SequenceRangeTests
             }
 
             TestContext.WriteLine($"{what} into {into}: {string.Join(", ", fastest.Select(run => $"{run.Key} {run.Value.TotalMilliseconds:F3} ms"))}, " +
-                $"median of the paired runs {Median(managedPairs):F3}" + (single ? $", plain against bare {Median(plainPairs):F3}" : ""));
+                $"median of the paired runs {Median(managedPairs):F3}" + (single ? $", plain against bare {Median(plainPairs):F3}" : "") +
+                $"; the server {string.Join(", ", used.Select(side => $"{side.Key} {side.Value}"))}");
             if (Median(managedPairs) >= 1.1)
             {
                 slow.Add($"{what} into {into} from a managed sequence, whose paired runs took {Median(managedPairs):F3} times as long as from a plain one " +
-                    $"(fastest {fastest["managed"]}, against {fastest["plain"]}) (2901)");
+                    $"(fastest {fastest["managed"]}, against {fastest["plain"]}), the server over the measured runs {used["managed"]}, " +
+                    $"against {used["plain"]} (2901)");
             }
 
             if (single && Median(plainPairs) >= 1.3)
             {
                 slow.Add($"{what} into {into} from a plain sequence, whose paired runs took {Median(plainPairs):F3} times as long as in a database without " +
-                    $"worf (fastest {fastest["plain"]}, against {fastest["bare"]}) (2902)");
+                    $"worf (fastest {fastest["plain"]}, against {fastest["bare"]}), the server over the measured runs {used["plain"]}, against " +
+                    $"{used["bare"]} (2902)");
             }
         }
 
@@ -6209,6 +6215,7 @@ public sealed partial class SequenceRangeTests
         // a statement more for as long as its five attempts ran one after another.
         Dictionary<string, (TimeSpan Managed, TimeSpan Plain)> fastest = forms.ToDictionary(form => form.What, _ => (TimeSpan.MaxValue, TimeSpan.MaxValue));
         Dictionary<string, List<double>> paired = forms.ToDictionary(form => form.What, _ => new List<double>());
+        Dictionary<string, (BackendUse Managed, BackendUse Plain)> used = forms.ToDictionary(form => form.What, _ => (default(BackendUse), default(BackendUse)));
         bool Slow(string what) => Median(paired[what]) >= 1.1;
         for (int attempt = 0; attempt < 5; attempt++)
         {
@@ -6247,6 +6254,7 @@ public sealed partial class SequenceRangeTests
                             run.BatchCommands.Add(new NpgsqlBatchCommand(text));
                         }
 
+                        BackendUse before = BackendUse.Read(connection.ProcessID);
                         Stopwatch timing = Stopwatch.StartNew();
                         await using (NpgsqlDataReader reader = await run.ExecuteReaderAsync(token))
                         {
@@ -6261,6 +6269,12 @@ public sealed partial class SequenceRangeTests
                         }
 
                         timing.Stop();
+                        BackendUse spent = BackendUse.Read(connection.ProcessID) - before;
+                        if (round >= 2)
+                        {
+                            used[what] = isManaged ? (used[what].Managed + spent, used[what].Plain) : (used[what].Managed, used[what].Plain + spent);
+                        }
+
                         managedRound = isManaged ? timing.Elapsed : managedRound;
                         plainRound = isManaged ? plainRound : timing.Elapsed;
                         if (round >= 2 && isManaged && timing.Elapsed < managed)
@@ -6281,7 +6295,7 @@ public sealed partial class SequenceRangeTests
 
                 fastest[what] = (managed, plain);
                 TestContext.WriteLine($"{what}, attempt {attempt + 1}: managed {managed.TotalMilliseconds:F3} ms, plain {plain.TotalMilliseconds:F3} ms, " +
-                    $"median of the paired rounds {Median(paired[what]):F3}");
+                    $"median of the paired rounds {Median(paired[what]):F3}; managed's server {used[what].Managed}, plain's {used[what].Plain}");
             }
         }
 
@@ -6323,56 +6337,11 @@ public sealed partial class SequenceRangeTests
             return $"over {sequence}, 50 more were kept {kept} times and had their plans read {read} times, and {marks}";
         }
 
-        // The CPU the server's processes spent on more rounds of a form over the managed sequence, against the plain one's,
-        // the rounds alternating, until each side has run a second and a half, which tells the work the managed
-        // statements cost from time their server waited.
-        async Task<double> CpuPairedAsync(string statement, int times, bool compiled)
-        {
-            await using NpgsqlConnection withManaged = await nodeA.OpenAsync(Database, token);
-            await using NpgsqlConnection withPlain = await nodeA.OpenAsync(Database, token);
-            if (compiled)
-            {
-                await ExecuteAsync(withManaged, CompiledEverything, token);
-                await ExecuteAsync(withPlain, CompiledEverything, token);
-            }
-
-            long[] used = new long[2];
-            Stopwatch running = Stopwatch.StartNew();
-            for (int round = 0; round < 400 && running.Elapsed < TimeSpan.FromSeconds(3); round++)
-            {
-                foreach ((NpgsqlConnection connection, string sequence, int side) in new[] { (withManaged, "s1", 0), (withPlain, "plain_s", 1) })
-                {
-                    await using NpgsqlBatch run = new(connection) { EnableErrorBarriers = true, Timeout = 120 };
-                    for (int i = 0; i < times; i++)
-                    {
-                        run.BatchCommands.Add(new NpgsqlBatchCommand(statement.Replace("{0}", sequence, StringComparison.Ordinal)));
-                    }
-
-                    long before = BackendCpu.Read(connection.ProcessID);
-                    await using (NpgsqlDataReader reader = await run.ExecuteReaderAsync(token))
-                    {
-                        do
-                        {
-                            while (await reader.ReadAsync(token))
-                            {
-                                _ = reader.GetValue(0);
-                            }
-                        }
-                        while (await reader.NextResultAsync(token));
-                    }
-
-                    used[side] += round >= 2 ? BackendCpu.Read(connection.ProcessID) - before : 0;
-                }
-            }
-
-            return used[1] > 0 ? (double)used[0] / used[1] : double.NaN;
-        }
-
         foreach ((string what, (TimeSpan managed, TimeSpan plain)) in fastest.Where(form => Slow(form.Key)))
         {
-            (_, string statement, int times, bool compiled) = forms.First(form => form.What == what);
+            (_, string statement, _, bool compiled) = forms.First(form => form.What == what);
             slow.Add($"{what}, whose paired rounds took {Median(paired[what]):F3} times as long over the managed sequence as over the plain one " +
-                $"(fastest {managed}, against {plain}), and its server {await CpuPairedAsync(statement, times, compiled):F3} times the CPU; " +
+                $"(fastest {managed}, against {plain}), its server over the measured rounds {used[what].Managed}, the plain one's {used[what].Plain}; " +
                 $"{await GuardDidAsync(statement, compiled, "s1")}; " + await GuardDidAsync(statement, compiled, "plain_s"));
         }
 
@@ -6470,7 +6439,7 @@ public sealed partial class SequenceRangeTests
             TimeSpan managed = TimeSpan.MaxValue;
             TimeSpan own = TimeSpan.MaxValue;
             List<double> paired = [];
-            (long Managed, long Own) used = (0, 0);
+            (BackendUse Managed, BackendUse Own) used = default;
             for (int attempt = 0; attempt < 5 && (attempt == 0 || Median(paired) >= 1.1); attempt++)
             {
                 // The sessions open in turns, so that where the host runs the session it starts first falls to each side in
@@ -6482,7 +6451,6 @@ public sealed partial class SequenceRangeTests
                 await pinned.KeepAwayAsync(second.ProcessID, token);
                 (NpgsqlConnection withWorf, NpgsqlConnection without) = attempt % 2 == 0 ? (first, second) : (second, first);
                 (NpgsqlConnection Connection, bool Managed)[] runs = [(withWorf, true), (without, false)];
-                (long managedFrom, long ownFrom) = (BackendCpu.Read(withWorf.ProcessID), BackendCpu.Read(without.ProcessID));
                 for (int round = 0; round < 10; round++)
                 {
                     string[] texts = statements(next);
@@ -6496,9 +6464,16 @@ public sealed partial class SequenceRangeTests
                             batch.BatchCommands.Add(new NpgsqlBatchCommand(text));
                         }
 
+                        BackendUse before = BackendUse.Read(connection.ProcessID);
                         Stopwatch timing = Stopwatch.StartNew();
                         _ = await batch.ExecuteNonQueryAsync(token);
                         timing.Stop();
+                        BackendUse spent = BackendUse.Read(connection.ProcessID) - before;
+                        if (round >= 2)
+                        {
+                            used = isManaged ? (used.Managed + spent, used.Own) : (used.Managed, used.Own + spent);
+                        }
+
                         took[isManaged] = timing.Elapsed;
                         if (round >= 2 && isManaged && timing.Elapsed < managed)
                         {
@@ -6515,16 +6490,14 @@ public sealed partial class SequenceRangeTests
                         paired.Add(took[true].TotalMilliseconds / took[false].TotalMilliseconds);
                     }
                 }
-
-                used = (used.Managed + BackendCpu.Read(withWorf.ProcessID) - managedFrom, used.Own + BackendCpu.Read(without.ProcessID) - ownFrom);
             }
 
             TestContext.WriteLine($"{what}: fastest {managed.TotalMilliseconds:F3} ms in worf's database, {own.TotalMilliseconds:F3} ms without worf, " +
-                $"median of the paired rounds {Median(paired):F3}");
+                $"median of the paired rounds {Median(paired):F3}; worf's database's server {used.Managed}, the other's {used.Own}");
             if (Median(paired) >= 1.1)
             {
                 slow.Add($"{what}, whose paired rounds took {Median(paired):F3} times as long as without worf (fastest {managed}, against {own}), " +
-                    $"and its server {(double)used.Managed / Math.Max(used.Own, 1):F3} times the CPU");
+                    $"its server over the measured rounds {used.Managed}, the other's {used.Own}");
             }
         }
 
@@ -6587,12 +6560,14 @@ public sealed partial class SequenceRangeTests
             // Each attempt's rounds are compared with one another, so that a round the host ran fast doesn't stand
             // against the rounds of the next attempt.
             Dictionary<string, TimeSpan> fastest = [];
+            Dictionary<string, BackendUse> used = [];
             List<double> managedPairs = [];
             List<double> plainPairs = [];
             bool Slow() => Median(managedPairs) >= 1.1 || Median(plainPairs) >= 1.1;
             for (int attempt = 0; attempt < 5 && (attempt == 0 || Slow()); attempt++)
             {
                 fastest = runs.ToDictionary(run => run.Name, _ => TimeSpan.MaxValue);
+                used = runs.ToDictionary(run => run.Name, _ => default(BackendUse));
                 managedPairs = [];
                 plainPairs = [];
                 List<NpgsqlConnection> sessions = [];
@@ -6619,6 +6594,7 @@ public sealed partial class SequenceRangeTests
                                     .Replace("{1}", (first + i).ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)));
                             }
 
+                            BackendUse before = BackendUse.Read(sessions[run].ProcessID);
                             Stopwatch timing = Stopwatch.StartNew();
                             await using (NpgsqlDataReader reader = await batch.ExecuteReaderAsync(token))
                             {
@@ -6633,6 +6609,7 @@ public sealed partial class SequenceRangeTests
                             }
 
                             timing.Stop();
+                            used[runs[run].Name] += round >= 2 ? BackendUse.Read(sessions[run].ProcessID) - before : default;
                             took[runs[run].Name] = timing.Elapsed;
                             if (round >= 2 && timing.Elapsed < fastest[runs[run].Name])
                             {
@@ -6657,7 +6634,8 @@ public sealed partial class SequenceRangeTests
             }
 
             TestContext.WriteLine($"{what}: {string.Join(", ", fastest.Select(run => $"{run.Key} {run.Value.TotalMilliseconds:F3} ms"))}, " +
-                $"medians of the paired rounds {Median(managedPairs):F3} managed and {Median(plainPairs):F3} plain");
+                $"medians of the paired rounds {Median(managedPairs):F3} managed and {Median(plainPairs):F3} plain; the servers " +
+                string.Join(", ", used.Select(side => $"{side.Key} {side.Value}")));
             if (Slow())
             {
                 // What the guard did with 50 more of the form, sent one at a time in a session that logs the guard's
@@ -6676,7 +6654,8 @@ public sealed partial class SequenceRangeTests
                 int kept = lines.Count(line => line.Contains("kept a statement's draws to run it again", StringComparison.Ordinal));
                 int read = lines.Count(line => line.Contains("read a statement's plan for its calls of nextval", StringComparison.Ordinal));
                 slow.Add($"{what}, whose paired rounds took {Median(managedPairs):F3} times as long over a managed sequence and {Median(plainPairs):F3} " +
-                    $"over a plain one as without worf (fastest {fastest["managed"]}, {fastest["plain"]} and {fastest["without worf"]}); of 50 more over " +
+                    $"over a plain one as without worf (fastest {fastest["managed"]}, {fastest["plain"]} and {fastest["without worf"]}), the servers over " +
+                    $"the measured rounds {string.Join(", ", used.Select(side => $"{side.Key} {side.Value}"))}; of 50 more over " +
                     $"the managed sequence, the guard kept {kept} and read the plans of {read}");
             }
         }
@@ -10273,7 +10252,7 @@ public sealed partial class SequenceRangeTests
         }
 
         HashSet<string> before = await InsertIdsAsync("before");
-        string drawnTo = await nodeB.SafePsqlAsync(Database, "SELECT pg_current_wal_lsn()::text", token);
+        string lastDrawn = await nodeB.SafePsqlAsync(Database, "SELECT pg_sequence_last_value('t_id_seq')", token);
         if (written)
         {
             _ = await nodeB.SafePsqlAsync(Database, "CREATE TABLE written_segment AS SELECT g, repeat('x', 100) AS v FROM generate_series(1, 200000) g", token);
@@ -10284,15 +10263,16 @@ public sealed partial class SequenceRangeTests
 
         await HearFromBAsync("after its draws");
 
-        // Where node_a stops and nothing holds the range row, its tables record node_b's position past the draws first:
-        // node_a hears a report as its call takes it in, before the call commits, so a call stopped with node_a could
-        // leave the tables at the position before the draws, which node_b's restored start doesn't go back past.
+        // Where node_a stops and nothing holds the range row, its tables record node_b's report of the draws first, with
+        // the WAL position past them that node_b read as it reported: node_a hears a report as its call takes it in,
+        // before the call commits, so a call stopped with node_a could leave the tables with the report before the
+        // draws, whose position node_b's restored start doesn't go back past.
         if (kind is "restarted" or "plain" or "twice")
         {
             Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, $"""
-                SELECT greatest(coalesce(wal_lsn, '0/0'), coalesce(reply_lsn, '0/0')) >= '{drawnTo}'
-                FROM worf.sequence_range_node WHERE seqoid = 't_id_seq'::regclass AND node_name = 'node_b'
-                """, token), "node_a's tables recording node_b's position past its draws");
+                SELECT drawn >= {lastDrawn} FROM worf.sequence_range_node
+                WHERE seqoid = 't_id_seq'::regclass AND node_name = 'node_b' AND via_node = node_id
+                """, token), "node_a's tables recording node_b's report of its draws");
         }
 
         // node_a stops and starts again only once node_b is restored, so that its shared memory forgets what node_b's
