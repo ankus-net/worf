@@ -106,6 +106,7 @@ async Task<double> BatchAsync(NpgsqlConnection session, string statement, string
         {
             while (await reader.ReadAsync())
             {
+                // The rows are read only so that the session sends them all, as the cost tests read theirs.
             }
         }
         while (await reader.NextResultAsync());
