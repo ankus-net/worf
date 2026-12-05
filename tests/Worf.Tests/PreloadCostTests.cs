@@ -82,7 +82,9 @@ public sealed class PreloadCostTests
                 await using NpgsqlConnection withWorf = attempt % 2 == 0 ? first : second;
                 await using NpgsqlConnection withoutWorf = attempt % 2 == 0 ? second : first;
                 await pinned.KeepAwayAsync(withWorf.ProcessID, token);
+                await MallocThresholds.SettleAsync(withWorf, token);
                 await pinned.KeepAwayAsync(withoutWorf.ProcessID, token);
+                await MallocThresholds.SettleAsync(withoutWorf, token);
                 (NpgsqlConnection Connection, bool Loading)[] runs = [(withWorf, true), (withoutWorf, false)];
                 for (int round = 0; round < 10; round++)
                 {

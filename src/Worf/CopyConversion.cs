@@ -325,8 +325,10 @@ internal static unsafe partial class CopyConversion
         }
         finally
         {
-            // A failure leaves it naming the row that failed.
+            // A failure leaves it naming the row that failed. COPY's state goes with its subtransaction when it fails,
+            // and EndCopyFrom frees it when it doesn't, so the conversions that follow write nothing through it.
             s_failedLine = cstate is null ? 0 : cstate->cur_lineno;
+            s_cstate = null;
             SequenceRangeGuard.StartedExpressions();
         }
 
@@ -1025,39 +1027,31 @@ internal static unsafe partial class CopyConversion
 
             return Worf.InOwnContext(() =>
             {
+                ulong rows;
+                SequenceRangeGuard.StartingCopy(relation, attnamelist);
+                CopyFromStateData* cstate = null;
                 try
                 {
-                    ulong rows;
-                    SequenceRangeGuard.StartingCopy(relation, attnamelist);
-                    CopyFromStateData* cstate;
-                    try
-                    {
-                        cstate = NativeMethods.BeginCopyFrom(pstate, relation, (Node*)s_checkWhere, null, false, BatchSource,
-                            attnamelist, Worf.CopyFromOptions());
-                        s_cstate = cstate;
-                        s_copyIndex = start;
-                        s_checkSkipped.Clear();
-                        rows = NativeMethods.CopyFrom(cstate);
-                    }
-                    finally
-                    {
-                        SequenceRangeGuard.StartedExpressions();
-                    }
-
-                    NativeMethods.EndCopyFrom(cstate);
-                    s_batchFailed.AddRange(s_checkSkipped);
+                    cstate = NativeMethods.BeginCopyFrom(pstate, relation, (Node*)s_checkWhere, null, false, BatchSource,
+                        attnamelist, Worf.CopyFromOptions());
+                    s_cstate = cstate;
+                    s_copyIndex = start;
                     s_checkSkipped.Clear();
-                    return rows;
+                    rows = NativeMethods.CopyFrom(cstate);
                 }
                 finally
                 {
-                    // COPY's state goes with the context.
-                    if (s_cstate is not null)
-                    {
-                        s_failedLine = s_cstate->cur_lineno;
-                        s_cstate = null;
-                    }
+                    // COPY's state goes with the context when it fails, and EndCopyFrom frees it when it doesn't, so
+                    // the line it's at is read here, and nothing writes through it after.
+                    s_failedLine = cstate is null ? 0 : cstate->cur_lineno;
+                    s_cstate = null;
+                    SequenceRangeGuard.StartedExpressions();
                 }
+
+                NativeMethods.EndCopyFrom(cstate);
+                s_batchFailed.AddRange(s_checkSkipped);
+                s_checkSkipped.Clear();
+                return rows;
             });
         }, PgSubtransactionMode.Atomic);
 

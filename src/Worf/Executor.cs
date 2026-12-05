@@ -256,6 +256,19 @@ internal static unsafe partial class Executor
         NativeGlobals.fmgr_hook = CountsDraws
             ? new fmgr_hook_type((delegate* unmanaged[Cdecl]<FmgrHookEventType, FmgrInfo*, ulong*, void>)&WorfDrawHook)
             : FmgrHookCallback;
+
+        // Where PostgreSQL keeps the object access hook and the fmgr hook check, and worf's own, which the hooks that
+        // leave their chains between statements write through, read now: Ankus checks a callback's binding as it's
+        // first read, which it refuses outside a call from PostgreSQL through Ankus, as in the callback that forgets a
+        // kept statement as its memory goes, which takes the check out, and which a cancelled statement's cleanup may
+        // be the first to run.
+        nint program = NativeLibrary.GetMainProgramHandle();
+        s_objectAccessHook = NativeLibrary.TryGetExport(program, "object_access_hook", out nint access) ? (nint*)access : null;
+        s_objectAccessAddress = (nint)ObjectAccessCallback.DangerousGetAddress();
+        s_objectAccessHookRead = true;
+        s_fmgrCheckHook = NativeLibrary.TryGetExport(program, "needs_fmgr_hook", out nint check) ? (nint*)check : null;
+        s_fmgrCheckAddress = (nint)NeedsFmgrHookCallback.DangerousGetAddress();
+        s_fmgrCheckHookRead = true;
         s_installed = true;
     }
 
@@ -450,6 +463,8 @@ internal static unsafe partial class Executor
         ProcessUtilityContext context, ParamListInfoData* @params, QueryEnvironment* queryEnv, _DestReceiver* dest,
         QueryCompletion* qc)
     {
+        PutAccessBack();
+        PutFmgrCheckBack();
         NoteSingleUserStart();
 #if ANKUS_PG15
         SequenceRangeGuard.TakeOffEndCallback();
@@ -901,6 +916,286 @@ internal static unsafe partial class Executor
         NodeTag.T_DoStmt or NodeTag.T_NotifyStmt or NodeTag.T_ListenStmt or NodeTag.T_UnlistenStmt or NodeTag.T_CheckPointStmt or
         NodeTag.T_LoadStmt or NodeTag.T_LockStmt or NodeTag.T_ConstraintsSetStmt);
 
+    // Starts a statement the guard leaves alone: a write to tables another node holds back, or whose indexes on this
+    // node alone a statement has hidden, still fails. Nothing else of worf's looks at it, as at its run, finish and
+    // end, so those hooks leave their chains where worf's leads each, until a statement the guard follows starts.
+    // Each of worf's hooks called back through Ankus, and a SELECT 1 in worf's database took 1.32 times the
+    // instructions it took in one without worf, a PL/pgSQL loop's INSERT twice as many.
+    private static void StartUnfollowed(QueryDesc* queryDesc, int eflags)
+    {
+        if (Worf.InOwnSql && queryDesc->plannedstmt is not null)
+        {
+            queryDesc->plannedstmt->jitFlags = 0;
+        }
+
+        if (!s_singleUserStartNoted)
+        {
+            NoteSingleUserStart();
+        }
+
+        if (DdlLock.UnfencesPending)
+        {
+            DdlLock.UnfencePending();
+        }
+
+        SequenceRangeGuard.CountUnfollowed();
+        if (queryDesc->operation != CmdType.CMD_SELECT && !(DdlLock.HoldsNoFences() && LocalIndex.HidesNone))
+        {
+            List<uint> written = DdlLock.WrittenTables(queryDesc, eflags);
+            DdlLock.CheckWrite(written);
+            LocalIndex.CheckWrites(written);
+        }
+
+        if (s_runHooksOut != (RunOut | FinishOut | EndOut))
+        {
+            TakeRunHooksOut(RunOut | FinishOut | EndOut);
+        }
+
+        if (!s_fmgrCheckOut)
+        {
+            TakeFmgrCheckOut();
+        }
+
+        SequenceRangeGuard.StartingUnfollowed(1);
+        try
+        {
+            if (SequenceRangeGuard.UnfollowedCalls)
+            {
+                StartPassingAccess(queryDesc, eflags);
+            }
+            else if (!s_nextExecutorStartHook.IsNull)
+            {
+                s_nextExecutorStartHook.Invoke(queryDesc, eflags);
+            }
+            else
+            {
+                NativeMethods.standard_ExecutorStart(queryDesc, eflags);
+            }
+        }
+        finally
+        {
+            SequenceRangeGuard.StartingUnfollowed(-1);
+        }
+
+        // A statement whose calls of nextval start as it runs, as a VALUES list's rows' do as the scan reaches each, runs
+        // with the object access hook out of its chain, so the run hook stays in for it, until its executor state's
+        // memory goes, as at its end or after a failure.
+        if (SequenceRangeGuard.DrawsAsItRuns && queryDesc->estate is not null &&
+            SequenceRangeGuard.CallWhenGone(queryDesc->estate->es_query_cxt, &DrawerGone, queryDesc))
+        {
+            s_drawsAsItRuns = (nint)queryDesc;
+            PutRunHooksBack(RunOut);
+        }
+    }
+
+    // The statement the guard left alone whose calls of nextval start as it runs, while its executor state lasts.
+    private static nint s_drawsAsItRuns;
+
+    // Forgets the statement whose calls of nextval start as it runs as the memory of its executor state goes, calling
+    // nothing of PostgreSQL's.
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void DrawerGone(void* queryDesc)
+    {
+        if ((nint)queryDesc == s_drawsAsItRuns)
+        {
+            s_drawsAsItRuns = 0;
+        }
+    }
+
+    // Whether worf's object access hook is out of its chain while a statement runs, as TakeAccessOut has it.
+    private static bool s_accessOut;
+
+    /// <summary>
+    /// Takes the object access hook out of its chain, where worf's leads it, while a statement the guard left alone
+    /// whose calls of nextval start as it runs runs, which its run hook puts back as the run returns or fails: the
+    /// guard left it alone as a client's statement outside any utility statement whose tables run no trigger of a
+    /// user's, so it runs nothing of a user's, and a statement that starts within it, which the start hook sees, puts
+    /// the hook back first where the guard follows it, as a utility statement does. Out of the run, as while a portal
+    /// waits for its client's next fetch, the hook sees every call, as one a client makes through the fast-path
+    /// interface. A call into worf for each of a list's 5,000 rows took the list 1.4 times as long, and a call the guard
+    /// couldn't name waited for every block's grantor.
+    /// </summary>
+    /// <returns>Whether it took the hook out.</returns>
+    private static bool TakeAccessOut()
+    {
+        nint* hook = ObjectAccessHookAddress();
+        if (s_accessOut || hook is null || *hook != s_objectAccessAddress || DdlReplication.Running || SequenceRangeGuard.RoutesDefaults)
+        {
+            return false;
+        }
+
+        *hook = (nint)s_nextObjectAccessHook.DangerousGetAddress();
+        s_accessOut = true;
+        return true;
+    }
+
+    // Puts the object access hook back first in its chain, where TakeAccessOut took it out.
+    private static void PutAccessBack()
+    {
+        if (s_accessOut)
+        {
+            *s_objectAccessHook = s_objectAccessAddress;
+            s_accessOut = false;
+        }
+    }
+
+    // Whether worf's fmgr hook check is out of its chain, as TakeFmgrCheckOut has it, where it is, and the address of
+    // worf's, found once, with where PostgreSQL keeps the check, or null where the server doesn't export it.
+    private static bool s_fmgrCheckOut;
+    private static nint* s_fmgrCheckHook;
+    private static bool s_fmgrCheckHookRead;
+    private static nint s_fmgrCheckAddress;
+
+    /// <summary>
+    /// Takes the fmgr hook check out of its chain, where worf's leads it, in a client's backend while no statement the
+    /// guard follows runs and no utility statement does, through PostgreSQL's variable, calling nothing of PostgreSQL's:
+    /// the planner asks the check of each function it may inline, as each set-returning function in FROM, and each
+    /// answer cost a statement a call into worf through Ankus, 23,000 instructions on a server that randomizes what it
+    /// allocates, as Ankus builds its own. worf's answer then is the next hook's, but for the functions of the guard's
+    /// triggers, those DDL being replicated runs and those a worker's triggers call, which a statement it follows, a
+    /// utility statement and a worker each have the check in its chain for.
+    /// </summary>
+    internal static void TakeFmgrCheckOut()
+    {
+        if (s_fmgrCheckOut || !SequenceRangeGuard.LeavesFmgrCheck || DdlReplication.Running)
+        {
+            return;
+        }
+
+        if (!s_fmgrCheckHookRead)
+        {
+            s_fmgrCheckHook = NativeLibrary.TryGetExport(NativeLibrary.GetMainProgramHandle(), "needs_fmgr_hook", out nint hook) ? (nint*)hook : null;
+            s_fmgrCheckAddress = (nint)NeedsFmgrHookCallback.DangerousGetAddress();
+            s_fmgrCheckHookRead = true;
+        }
+
+        if (s_fmgrCheckHook is not null && *s_fmgrCheckHook == s_fmgrCheckAddress)
+        {
+            *s_fmgrCheckHook = (nint)s_nextNeedsFmgrHook.DangerousGetAddress();
+            s_fmgrCheckOut = true;
+        }
+    }
+
+    // Puts the fmgr hook check back first in its chain, where TakeFmgrCheckOut took it out.
+    private static void PutFmgrCheckBack()
+    {
+        if (s_fmgrCheckOut)
+        {
+            *s_fmgrCheckHook = s_fmgrCheckAddress;
+            s_fmgrCheckOut = false;
+        }
+    }
+
+    // Starts a statement whose expressions' calls worf's object access hook looks for nothing in, as one the guard
+    // leaves alone or one that goes by what it kept and calls none of a user's functions, which might run statements
+    // as it starts, with the hook out of its chain meanwhile where worf's leads it, so that each call of a function, as
+    // nextval, that starts doesn't call into worf. DDL being replicated notes the functions it runs, and partitions a
+    // statement opens as it routes rows their guards' checks, so the hook stays for those. A call into worf cost each
+    // call of nextval that started 1,000 instructions.
+    private static void StartPassingAccess(QueryDesc* queryDesc, int eflags)
+    {
+        nint* hook = ObjectAccessHookAddress();
+        bool passing = hook is not null && *hook == s_objectAccessAddress && !DdlReplication.Running && !SequenceRangeGuard.RoutesDefaults;
+        if (passing)
+        {
+            *hook = (nint)s_nextObjectAccessHook.DangerousGetAddress();
+        }
+
+        try
+        {
+            if (!s_nextExecutorStartHook.IsNull)
+            {
+                s_nextExecutorStartHook.Invoke(queryDesc, eflags);
+            }
+            else
+            {
+                NativeMethods.standard_ExecutorStart(queryDesc, eflags);
+            }
+        }
+        finally
+        {
+            if (passing)
+            {
+                *hook = s_objectAccessAddress;
+            }
+        }
+    }
+
+    // Where PostgreSQL keeps its object access hook, found once, or null where the server doesn't export it, and the
+    // address of worf's.
+    private static nint* s_objectAccessHook;
+    private static bool s_objectAccessHookRead;
+    private static nint s_objectAccessAddress;
+
+    private static nint* ObjectAccessHookAddress()
+    {
+        if (!s_objectAccessHookRead)
+        {
+            s_objectAccessHook = NativeLibrary.TryGetExport(NativeLibrary.GetMainProgramHandle(), "object_access_hook", out nint hook) ? (nint*)hook : null;
+            s_objectAccessAddress = (nint)ObjectAccessCallback.DangerousGetAddress();
+            s_objectAccessHookRead = true;
+        }
+
+        return s_objectAccessHook;
+    }
+
+    // The run, finish and end hooks out of their chains for the statements the guard leaves alone, one bit each, as
+    // s_hooksOut has them.
+    private static int s_runHooksOut;
+
+    // Takes some of the run, finish and end hooks out of their chains, each that worf's leads, as StandAsideWithoutWorf
+    // does.
+    private static void TakeRunHooksOut(int hooks)
+    {
+        if ((hooks & RunOut) != 0 && (s_runHooksOut & RunOut) == 0 && NativeGlobals.ExecutorRun_hook.DangerousGetAddress() == ExecutorRunCallback.DangerousGetAddress())
+        {
+            NativeGlobals.ExecutorRun_hook = s_nextExecutorRunHook;
+            s_runHooksOut |= RunOut;
+        }
+
+        if ((hooks & FinishOut) != 0 && (s_runHooksOut & FinishOut) == 0 && NativeGlobals.ExecutorFinish_hook.DangerousGetAddress() == ExecutorFinishCallback.DangerousGetAddress())
+        {
+            NativeGlobals.ExecutorFinish_hook = s_nextExecutorFinishHook;
+            s_runHooksOut |= FinishOut;
+        }
+
+        if ((hooks & EndOut) != 0 && (s_runHooksOut & EndOut) == 0 && NativeGlobals.ExecutorEnd_hook.DangerousGetAddress() == ExecutorEndCallback.DangerousGetAddress())
+        {
+            NativeGlobals.ExecutorEnd_hook = s_nextExecutorEndHook;
+            s_runHooksOut |= EndOut;
+        }
+    }
+
+    // Puts some of the run, finish and end hooks back first in their chains, as TakeHooksBack does, for a statement the
+    // guard follows, which they stay in for while one runs.
+    private static void PutRunHooksBack(int hooks)
+    {
+        if ((s_runHooksOut & hooks) == 0)
+        {
+            return;
+        }
+
+        if ((s_runHooksOut & hooks & RunOut) != 0)
+        {
+            s_nextExecutorRunHook = NativeGlobals.ExecutorRun_hook;
+            NativeGlobals.ExecutorRun_hook = ExecutorRunCallback;
+        }
+
+        if ((s_runHooksOut & hooks & FinishOut) != 0)
+        {
+            s_nextExecutorFinishHook = NativeGlobals.ExecutorFinish_hook;
+            NativeGlobals.ExecutorFinish_hook = ExecutorFinishCallback;
+        }
+
+        if ((s_runHooksOut & hooks & EndOut) != 0)
+        {
+            s_nextExecutorEndHook = NativeGlobals.ExecutorEnd_hook;
+            NativeGlobals.ExecutorEnd_hook = ExecutorEndCallback;
+        }
+
+        s_runHooksOut &= ~hooks;
+    }
+
     private static void WorfExecutorStart(QueryDesc* queryDesc, int eflags)
     {
         if (!s_databaseChecked)
@@ -925,12 +1220,24 @@ internal static unsafe partial class Executor
         if (s_hookFailure is { } failure)
         {
             s_hookFailure = null;
-            throw new InvalidOperationException("worf's fmgr hook failed.", failure);
+            throw new InvalidOperationException($"worf's fmgr hook failed: {failure.GetType().Name}: {failure.Message}", failure);
         }
 
 #if ANKUS_PG15
         SequenceRangeGuard.TakeOffEndCallback();
 #endif
+
+        // A statement the guard leaves alone, which starts while it follows no other, passes the run, finish and end
+        // hooks by, which leave their chains for it where worf's leads each.
+        if (!SequenceRangeGuard.FollowsAny && SequenceRangeGuard.Unfollowed(queryDesc, eflags))
+        {
+            StartUnfollowed(queryDesc, eflags);
+            return;
+        }
+
+        PutAccessBack();
+        PutFmgrCheckBack();
+        SequenceRangeGuard.Follow((nint)queryDesc);
 
         // worf's own statements are small and gain nothing from JIT, which a low jit_above_cost has PostgreSQL compile
         // them with. One that runs as a session ends, as worf's look at each temporary object PostgreSQL then drops,
@@ -941,9 +1248,37 @@ internal static unsafe partial class Executor
             queryDesc->plannedstmt->jitFlags = 0;
         }
 
-        NoteSingleUserStart();
-        DdlLock.UnfencePending();
-        List<uint> written = DdlLock.WrittenTables(queryDesc, eflags);
+        if (!s_singleUserStartNoted)
+        {
+            NoteSingleUserStart();
+        }
+
+        if (DdlLock.UnfencesPending)
+        {
+            DdlLock.UnfencePending();
+        }
+
+        // The list of the tables the statement writes is one of those the backend keeps to use again: one made for each
+        // statement was the only thing a statement that goes by what the guard kept allocated on the .NET heap.
+        List<uint> written = s_freeWritten.Count > 0 ? s_freeWritten.Pop() : [];
+        try
+        {
+            DdlLock.WrittenTables(queryDesc, eflags, written);
+            StartFollowed(queryDesc, eflags, written);
+        }
+        finally
+        {
+            written.Clear();
+            s_freeWritten.Push(written);
+        }
+    }
+
+    // The lists of written tables free to use again, as statements the guard follows start.
+    private static readonly Stack<List<uint>> s_freeWritten = new();
+
+    // Starts a statement the guard follows, which writes the tables given.
+    private static void StartFollowed(QueryDesc* queryDesc, int eflags, List<uint> written)
+    {
         if (written.Count > 0)
         {
             // A write to a guarded table holds off worf's drop before it reads worf's tables, which the drop waits for.
@@ -952,10 +1287,20 @@ internal static unsafe partial class Executor
             LocalIndex.CheckWrites(written);
         }
 
-        // An INSERT of one row that ran in full before goes by what the guard kept of it.
+        // An INSERT of one row that ran in full before goes by what the guard kept of it, which its run and finish
+        // leave alone, so those hooks leave their chains for it, unless another statement the guard follows needs them.
         bool settled = SequenceRangeGuard.StartsSettled(queryDesc, (eflags & ExecFlagExplainOnly) != 0);
-        if (!settled)
+        if (settled)
         {
+            SequenceRangeGuard.Settle((nint)queryDesc);
+            if ((s_runHooksOut & (RunOut | FinishOut)) != (RunOut | FinishOut) && !SequenceRangeGuard.FollowsRunning)
+            {
+                TakeRunHooksOut(RunOut | FinishOut);
+            }
+        }
+        else
+        {
+            PutRunHooksBack(RunOut | FinishOut | EndOut);
             SequenceRangeGuard.StartStatement(queryDesc, written);
 
             // A statement only explained draws nothing as its expressions start, unless it prunes partitions through a call.
@@ -966,7 +1311,11 @@ internal static unsafe partial class Executor
         bool started = false;
         try
         {
-            if (!s_nextExecutorStartHook.IsNull)
+            if (settled && SequenceRangeGuard.CallsNoUserFunction(queryDesc))
+            {
+                StartPassingAccess(queryDesc, eflags);
+            }
+            else if (!s_nextExecutorStartHook.IsNull)
             {
                 s_nextExecutorStartHook.Invoke(queryDesc, eflags);
             }
@@ -981,7 +1330,17 @@ internal static unsafe partial class Executor
         {
             if (settled)
             {
-                SequenceRangeGuard.StartedSettled((nint)queryDesc, started);
+                // It forgets itself as its executor state goes, and needs the end hook no more than the run and finish,
+                // unless the memory for that wasn't there, when it keeps the hooks in, as any other statement followed.
+                if (!SequenceRangeGuard.StartedSettled((nint)queryDesc, started))
+                {
+                    SequenceRangeGuard.Unsettle((nint)queryDesc);
+                    PutRunHooksBack(RunOut | FinishOut | EndOut);
+                }
+                else if ((s_runHooksOut & EndOut) == 0 && !SequenceRangeGuard.FollowsRunning)
+                {
+                    TakeRunHooksOut(EndOut);
+                }
             }
             else
             {
@@ -996,23 +1355,34 @@ internal static unsafe partial class Executor
     private static void WorfExecutorRun(QueryDesc* queryDesc, ScanDirection direction, ulong count)
 #endif
     {
-        if (s_standingAside)
+        if (s_standingAside || !SequenceRangeGuard.Follows((nint)queryDesc))
         {
-            if (!s_nextExecutorRunHook.IsNull)
+            bool passing = !s_standingAside && (nint)queryDesc == s_drawsAsItRuns && TakeAccessOut();
+            try
             {
+                if (!s_nextExecutorRunHook.IsNull)
+                {
 #if ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17
-                s_nextExecutorRunHook.Invoke(queryDesc, direction, count, executeOnce);
+                    s_nextExecutorRunHook.Invoke(queryDesc, direction, count, executeOnce);
 #else
-                s_nextExecutorRunHook.Invoke(queryDesc, direction, count);
+                    s_nextExecutorRunHook.Invoke(queryDesc, direction, count);
 #endif
+                }
+                else
+                {
+#if ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17
+                    NativeMethods.standard_ExecutorRun(queryDesc, direction, count, executeOnce);
+#else
+                    NativeMethods.standard_ExecutorRun(queryDesc, direction, count);
+#endif
+                }
             }
-            else
+            finally
             {
-#if ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17
-                NativeMethods.standard_ExecutorRun(queryDesc, direction, count, executeOnce);
-#else
-                NativeMethods.standard_ExecutorRun(queryDesc, direction, count);
-#endif
+                if (passing)
+                {
+                    PutAccessBack();
+                }
             }
 
             return;
@@ -1067,7 +1437,7 @@ internal static unsafe partial class Executor
 
     private static void WorfExecutorFinish(QueryDesc* queryDesc)
     {
-        if (s_standingAside)
+        if (s_standingAside || !SequenceRangeGuard.Follows((nint)queryDesc))
         {
             if (!s_nextExecutorFinishHook.IsNull)
             {
@@ -1115,9 +1485,10 @@ internal static unsafe partial class Executor
 
     private static void WorfExecutorEnd(QueryDesc* queryDesc)
     {
-        if (!s_standingAside)
+        if (!s_standingAside && SequenceRangeGuard.Unfollow((nint)queryDesc))
         {
             SequenceRangeGuard.EndStatement(queryDesc);
+            TakeFmgrCheckOut();
         }
 
         if (!s_nextExecutorEndHook.IsNull)
@@ -1137,9 +1508,16 @@ internal static unsafe partial class Executor
     /// </summary>
     private static void NoteSingleUserStart()
     {
-        if (!s_singleUserStartNoted && !NativeGlobals.IsUnderPostmaster)
+        if (s_singleUserStartNoted)
         {
-            s_singleUserStartNoted = true;
+            return;
+        }
+
+        // A backend under a postmaster notes nothing, which it asks once: each read of PostgreSQL's globals through
+        // Ankus costs 145 instructions.
+        s_singleUserStartNoted = true;
+        if (!NativeGlobals.IsUnderPostmaster)
+        {
             _ = SequenceRangeHeard.NoteStart();
         }
     }

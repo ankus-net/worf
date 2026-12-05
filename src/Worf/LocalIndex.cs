@@ -1001,6 +1001,11 @@ internal static unsafe partial class LocalIndex
     private static byte[] Terminated(byte[] name) => [.. name, 0];
 
     /// <summary>
+    /// Gets whether no statement has hidden a table's indexes on this node alone, so no write fails for them.
+    /// </summary>
+    internal static bool HidesNone => s_unliveTables.Count == 0;
+
+    /// <summary>
     /// Fails a write to a table whose indexes on this node alone a statement has hidden as not live, as from an event
     /// trigger or a function that the statement runs, since the indexes wouldn't get its rows. A write to a
     /// partitioned table checks the partitions it can reach.

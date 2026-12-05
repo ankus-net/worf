@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using Ankus.Postgres;
@@ -163,7 +164,7 @@ internal static unsafe partial class DdlLock
     internal static PgLwLock<WorfFenceTable, WorfFence> Fences { get; } = new("worf_fences");
 
     // Whether any fence is held, read without the lock before every write.
-    private static PgAtomic<int> FenceCount { get; } = new("worf_fence_count");
+    private static PgShared<WorfFenceCount> FenceCount { get; } = new("worf_fence_count");
 
     [PgNativeCallback(nameof(StatementTransactionEnded))]
     private static partial XactCallback StatementTransactionCallback { get; }
@@ -174,7 +175,7 @@ internal static unsafe partial class DdlLock
     internal static void ShmemInit()
     {
         PgSharedMemory.Initialize(Fences, MaxFencedTables, static () => default, static _ => default);
-        PgSharedMemory.Initialize(FenceCount, static () => 0);
+        PgSharedMemory.Initialize(FenceCount);
     }
 
     /// <summary>
@@ -402,6 +403,35 @@ internal static unsafe partial class DdlLock
     }
 
     /// <summary>
+    /// Checks, without a call into PostgreSQL, whether no write can be held back: this backend has read back its
+    /// database's kept fences, and the node holds none, as the count in shared memory says.
+    /// </summary>
+    /// <returns>Whether none can.</returns>
+    internal static bool HoldsNoFences()
+    {
+        if (!s_loaded)
+        {
+            return false;
+        }
+
+        return Volatile.Read(ref *HeldCount()) == 0;
+    }
+
+    // Where shared memory counts the fences held, found once: reading the count through Ankus cost each write 1,700
+    // instructions.
+    private static int* s_heldCount;
+
+    private static int* HeldCount()
+    {
+        if (s_heldCount is null)
+        {
+            s_heldCount = (int*)FenceCount.Read(static (in shared) => (nint)Unsafe.AsPointer(ref Unsafe.AsRef(in shared.Held)));
+        }
+
+        return s_heldCount;
+    }
+
+    /// <summary>
     /// Checks whether this database may hold fences, as only one with worf may.
     /// </summary>
     /// <returns>Whether it may.</returns>
@@ -422,11 +452,23 @@ internal static unsafe partial class DdlLock
     /// <returns>The tables it writes to.</returns>
     internal static List<uint> WrittenTables(QueryDesc* queryDesc, int eflags)
     {
-        PlannedStmt* plan = queryDesc->plannedstmt;
         List<uint> relids = [];
+        WrittenTables(queryDesc, eflags, relids);
+        return relids;
+    }
+
+    /// <summary>
+    /// Adds the result relations of a statement about to run to a list, none when it's only explained.
+    /// </summary>
+    /// <param name="queryDesc">The statement.</param>
+    /// <param name="eflags">The executor's flags.</param>
+    /// <param name="relids">The list.</param>
+    internal static void WrittenTables(QueryDesc* queryDesc, int eflags, List<uint> relids)
+    {
+        PlannedStmt* plan = queryDesc->plannedstmt;
         if ((eflags & ExplainOnly) != 0)
         {
-            return relids;
+            return;
         }
 
 #if ANKUS_PG19
@@ -436,13 +478,13 @@ internal static unsafe partial class DdlLock
             relids.Add(((RangeTblEntry*)NativeMethods.list_nth(plan->rtable, rti - 1))->relid);
         }
 #else
+        // The range table is read in place: a call of list_nth through Ankus cost each written table 340 instructions.
         List* results = plan->resultRelations;
         for (int i = 0; results is not null && i < results->length; i++)
         {
-            relids.Add(((RangeTblEntry*)NativeMethods.list_nth(plan->rtable, results->elements[i].int_value - 1))->relid);
+            relids.Add(((RangeTblEntry*)plan->rtable->elements[results->elements[i].int_value - 1].ptr_value)->relid);
         }
 #endif
-        return relids;
     }
 
     /// <summary>
@@ -761,7 +803,7 @@ internal static unsafe partial class DdlLock
     private static long[] OrphanedFences(uint originNode)
     {
         // A keeping session that ended marked its fences, as one whose process is gone.
-        if (FenceCount.Value == 0)
+        if (Volatile.Read(ref *HeldCount()) == 0)
         {
             return [];
         }
@@ -912,13 +954,13 @@ internal static unsafe partial class DdlLock
     /// </summary>
     private static void Check(List<uint> relids, bool ddl)
     {
-        if (NativeGlobals.SessionReplicationRole == SessionReplicationRoleReplica)
+        if (HoldsNoFences() || NativeGlobals.SessionReplicationRole == SessionReplicationRoleReplica)
         {
             return;
         }
 
         EnsureLoaded();
-        if (FenceCount.Value == 0)
+        if (Volatile.Read(ref *HeldCount()) == 0)
         {
             return;
         }
@@ -1040,7 +1082,7 @@ internal static unsafe partial class DdlLock
             table.Used -= released;
             table.Generation++;
             guard.Header = table;
-            _ = PgAtomic.Add(FenceCount, -released);
+            _ = Interlocked.Add(ref *HeldCount(), -released);
         }
 
         return released;
@@ -1100,7 +1142,7 @@ internal static unsafe partial class DdlLock
                     if (fence.Id != 0)
                     {
                         table.Used--;
-                        _ = PgAtomic.Add(FenceCount, -1);
+                        _ = Interlocked.Decrement(ref *HeldCount());
                     }
 
                     free = next;
@@ -1123,7 +1165,7 @@ internal static unsafe partial class DdlLock
                 BlocksWrites = blocksWrites,
             };
             table.Used++;
-            _ = PgAtomic.Add(FenceCount, 1);
+            _ = Interlocked.Increment(ref *HeldCount());
         }
 
         // A database with no fences can be read again at no risk, so a full cache forgets one.
@@ -1701,6 +1743,12 @@ internal static unsafe partial class DdlLock
             }
         });
     }
+
+    /// <summary>
+    /// Gets whether fences of subtransactions that rolled back wait to be let go, as <see cref="UnfencePending"/> does
+    /// before a statement runs.
+    /// </summary>
+    internal static bool UnfencesPending => s_pendingUnfences.Count != 0;
 
     /// <summary>
     /// Lets go of the fences of subtransactions that rolled back on the nodes that hold others of the transaction,

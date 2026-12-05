@@ -1,3 +1,4 @@
+using System.Globalization;
 using Ankus.Postgres;
 
 namespace Worf;
@@ -7,6 +8,26 @@ namespace Worf;
 /// </summary>
 internal static class Monitoring
 {
+    /// <summary>
+    /// Tells what the session's .NET heap holds and has taken: the bytes the heap holds as its last collection left it,
+    /// those allocated in the session since it started, all of them on its one thread, and the collections of each
+    /// generation so far, as JSON. Diagnostics read it beside PostgreSQL's memory contexts, so that a session that grows
+    /// shows where.
+    /// </summary>
+    /// <returns>The figures.</returns>
+    [PgFunction(Sql = """
+        CREATE FUNCTION worf.backend_memory() RETURNS text VOLATILE LANGUAGE c AS '@MODULE_PATHNAME@', '@FUNCTION_NAME@';
+        REVOKE ALL ON FUNCTION worf.backend_memory() FROM public;
+        """)]
+    internal static string BackendMemory()
+    {
+        GCMemoryInfo heap = GC.GetGCMemoryInfo();
+        long allocated = GC.GetAllocatedBytesForCurrentThread();
+        return string.Create(CultureInfo.InvariantCulture,
+            $"{{\"heap\": {heap.HeapSizeBytes}, \"allocated\": {allocated}, \"committed\": {heap.TotalCommittedBytes}, " +
+            $"\"collections\": [{GC.CollectionCount(0)}, {GC.CollectionCount(1)}, {GC.CollectionCount(2)}]}}");
+    }
+
     /// <summary>
     /// Wait for the confirmed_flush_lsn of the specified slot, or all logical slots if none given, to pass the
     /// supplied value. If no position is supplied the write position is used. No timeout is offered, use a
