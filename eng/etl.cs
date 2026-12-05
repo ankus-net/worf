@@ -5,6 +5,8 @@
 // Usage: dotnet run eng/etl.cs -- --traces <directory> --symbols <directory> [--top <count>]
 
 #:package Microsoft.Windows.EventTracing.Processing.All
+#:property PublishAot=false
+#:property BuiltInComInteropSupport=true
 
 using System.Globalization;
 using Microsoft.Windows.EventTracing;

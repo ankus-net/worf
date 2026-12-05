@@ -305,6 +305,8 @@ jobs:
           name: profile-win-x64-pg18
           path: |
             artifacts/profile/
+            src/Worf/bin/ankus/pg18/win-x64/Release/worf.dll
+            src/Worf/bin/ankus/pg18/win-x64/Release/worf.pdb
             ${{ runner.temp }}/profile-server.log
           if-no-files-found: ignore
           retention-days: 7

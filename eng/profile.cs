@@ -3,7 +3,8 @@
 // a plain one in a database without worf, sent as the tests send them, a batch of statements each followed by a Sync.
 // Each side runs in a session of its own, after one statement that settles glibc's malloc thresholds where there are
 // any and two batches that warm it up. Every side is timed first, then traced: WPR samples every processor every
-// 0.1221 ms while the side's batches run, and each trace is written beside a file with the session's process ID and
+// millisecond, its default, while the side's batches run, as a faster rate's stack walks doubled each statement's
+// time, and each trace is written beside a file with the session's process ID and
 // the statements it ran, for etl.cs. The cluster must be running, with databases w and bare as the profile workflow
 // makes them. WPR needs an elevated session, as hosted runners have.
 // Usage: dotnet run eng/profile.cs -- --port <port> --output <directory> [--batches <count>]
@@ -16,7 +17,7 @@ using Npgsql;
 
 int port = 5432;
 string output = "artifacts/profile";
-int batches = 40;
+int batches = 120;
 for (int index = 0; index < args.Length; index++)
 {
     switch (args[index])
@@ -45,7 +46,6 @@ Directory.CreateDirectory(output);
 ];
 (string Name, string Database, string Sequence)[] sides = [("managed", "w", "s1"), ("plain", "w", "plain_s"), ("bare", "bare", "plain_s")];
 long next = 1_000_000;
-_ = Run("wpr", "-setprofint 1221");
 foreach ((string form, string statement) in forms)
 {
     foreach ((string side, string database, string sequence) in sides)
