@@ -14,6 +14,10 @@ on:
         description: Run the nightly configuration
         type: boolean
         default: false
+      profile:
+        description: Only profile the cost tests' statements on Windows, with eng/profile.cs and eng/etl.cs
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -30,6 +34,7 @@ env:
 jobs:
   test:
     name: PostgreSQL ${{ matrix.postgresql }} on ${{ matrix.platform }}
+    if: inputs.profile != true
     strategy:
       fail-fast: false
       matrix:
@@ -226,5 +231,80 @@ jobs:
             src/Worf/pg_regress/results/
             src/Worf/pg_regress/regression.diffs
             artifacts/regress-home/clusters/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Profiles, on a hosted Windows runner as the jobs above run the cost tests, what a statement in worf's database costs
+  # beyond one in a database without worf: eng/profile.cs times and traces the statements with Windows Performance
+  # Recorder, which needs the runner's elevated session, and eng/etl.cs reads the traces. Only a dispatched run that
+  # asks for it profiles, and it runs nothing else.
+  profile:
+    name: Profile PostgreSQL 18 on win-x64
+    if: inputs.profile == true
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup
+        with:
+          platform: win-x64
+          postgresql: 18
+          release: false
+
+      - name: Build
+        run: dotnet ankus build --pg 18 --project src/Worf/Worf.csproj
+
+      # The cluster takes the settings the cost tests' nodes take, with worf loaded from the build's publication, and the
+      # databases the profile reads: worf's, with a managed sequence and a plain one, and one without worf.
+      - name: Start a cluster
+        run: |
+          bin=$(cygpath -u "$(dirname "$(jq -r '.pg18' "$HOME/.ankus/config.json")")")
+          echo "PGBIN=$bin" >> "$GITHUB_ENV"
+          publication=$(cygpath -m "$PWD/src/Worf/bin/ankus/pg18/win-x64/Release")
+          data="$RUNNER_TEMP/profile-data"
+          "$bin/initdb" -D "$data" -U postgres -A trust --no-sync > /dev/null
+          {
+            echo "port = 5790"
+            echo "listen_addresses = '127.0.0.1'"
+            echo "shared_preload_libraries = 'worf'"
+            echo "dynamic_library_path = '$publication;\$libdir'"
+            echo "extension_control_path = '$publication;\$system'"
+            echo "wal_level = logical"
+            echo "max_worker_processes = 16"
+            echo "synchronous_commit = off"
+            echo "autovacuum = off"
+            echo "worf.sequence_range_check_interval = 100"
+            echo "worf.sequence_range_exchange_interval = 500"
+          } >> "$data/postgresql.conf"
+          "$bin/pg_ctl" -D "$data" -l "$RUNNER_TEMP/profile-server.log" -w start
+          psql() { "$bin/psql" -h 127.0.0.1 -p 5790 -U postgres -qAt -v ON_ERROR_STOP=1 "$@"; }
+          psql -d postgres -c "CREATE DATABASE w" -c "CREATE DATABASE bare"
+          psql -d w -c "CREATE EXTENSION worf" \
+            -c "SELECT 1 FROM worf.create_node(node_name := 'profiled', dsn := 'host=127.0.0.1 port=5790 dbname=w user=postgres')" \
+            -c "CREATE SEQUENCE s1" -c "CREATE SEQUENCE plain_s" \
+            -c "CREATE TABLE dt_s1 (id bigint DEFAULT nextval('s1'), v int, w bigint)" \
+            -c "CREATE TABLE dt_plain_s (id bigint DEFAULT nextval('plain_s'), v int, w bigint)" \
+            -c "SELECT 1 FROM worf.enable_sequence_range('s1', participants := '{}', range_size := 100000000)"
+          psql -d bare -c "CREATE SEQUENCE plain_s" -c "CREATE TABLE dt_plain_s (id bigint DEFAULT nextval('plain_s'), v int, w bigint)"
+          for i in $(seq 1 50); do [ "$(psql -d w -c "SELECT bool_and(state = 'active') FROM worf.sequence_ranges")" = t ] && break; sleep 0.2; done
+
+      - name: Profile
+        run: dotnet run eng/profile.cs -- --port 5790 --output artifacts/profile
+
+      - name: Read the traces
+        run: dotnet run eng/etl.cs -- --traces artifacts/profile --symbols "$(cygpath -w "$PWD/src/Worf/bin/ankus/pg18/win-x64/Release")"
+
+      - name: Save the traces
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: profile-win-x64-pg18
+          path: |
+            artifacts/profile/
+            ${{ runner.temp }}/profile-server.log
           if-no-files-found: ignore
           retention-days: 7

@@ -1,0 +1,98 @@
+// Reads the traces profile.cs writes: for each, the CPU samples of the measured session's process, by module and by
+// function, as microseconds a statement, and for each form what the sides over a sequence in worf's database spent
+// beyond the side in the database without worf. worf's symbols come from the publication's PDB, Windows' from
+// Microsoft's symbol server; PostgreSQL's packages ship none, so its frames show as its module.
+// Usage: dotnet run eng/etl.cs -- --traces <directory> --symbols <directory> [--top <count>]
+
+#:package Microsoft.Windows.EventTracing.Processing.All
+
+using System.Globalization;
+using Microsoft.Windows.EventTracing;
+using Microsoft.Windows.EventTracing.Cpu;
+using Microsoft.Windows.EventTracing.Symbols;
+
+string traces = "artifacts/profile";
+string symbols = ".";
+int top = 25;
+for (int index = 0; index < args.Length; index++)
+{
+    switch (args[index])
+    {
+        case "--traces":
+            traces = args[++index];
+            break;
+        case "--symbols":
+            symbols = args[++index];
+            break;
+        case "--top":
+            top = int.Parse(args[++index], CultureInfo.InvariantCulture);
+            break;
+        default:
+            Console.Error.WriteLine($"Unknown option: {args[index]}");
+            return 1;
+    }
+}
+
+Dictionary<string, (Dictionary<string, double> Modules, Dictionary<string, double> Functions, double Total)> read = [];
+foreach (string etl in Directory.EnumerateFiles(traces, "*.etl").Order(StringComparer.Ordinal))
+{
+    string name = Path.GetFileNameWithoutExtension(etl);
+    string[] told = (await File.ReadAllTextAsync(Path.ChangeExtension(etl, ".txt"))).Split(' ');
+    int pid = int.Parse(told[0], CultureInfo.InvariantCulture);
+    double statements = double.Parse(told[1], CultureInfo.InvariantCulture);
+    using ITraceProcessor trace = TraceProcessor.Create(etl, new TraceProcessorSettings { AllowLostEvents = true });
+    IPendingResult<ICpuSampleDataSource> pendingSamples = trace.UseCpuSamplingData();
+    IPendingResult<ISymbolDataSource> pendingSymbols = trace.UseSymbols();
+    trace.Process();
+    await pendingSymbols.Result.LoadSymbolsAsync(SymCachePath.Automatic, new RawSymbolPath($"{symbols};srv*{Path.Join(Path.GetTempPath(), "symbols")}*https://msdl.microsoft.com/download/symbols"));
+    Dictionary<string, double> modules = [];
+    Dictionary<string, double> functions = [];
+    double total = 0;
+    foreach (ICpuSample sample in pendingSamples.Result.Samples)
+    {
+        if (sample.Process?.Id != pid)
+        {
+            continue;
+        }
+
+        double microseconds = (double)sample.Weight.TotalMicroseconds / statements;
+        total += microseconds;
+        string module = sample.Image?.FileName ?? "?";
+        string function = sample.TopStackFrame.Symbol?.FunctionName ?? "?";
+        modules[module] = modules.GetValueOrDefault(module) + microseconds;
+        functions[$"{module}!{function}"] = functions.GetValueOrDefault($"{module}!{function}") + microseconds;
+    }
+
+    read[name] = (modules, functions, total);
+    Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{name}: {total:F2} us a statement on the session's processor"));
+    foreach ((string module, double spent) in modules.OrderByDescending(pair => pair.Value).Take(top))
+    {
+        Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"  {spent,8:F3} {module}"));
+    }
+}
+
+foreach (string form in read.Keys.Select(name => name[..name.IndexOf('-', StringComparison.Ordinal)]).Distinct())
+{
+    if (!read.TryGetValue($"{form}-bare", out (Dictionary<string, double> Modules, Dictionary<string, double> Functions, double Total) bare))
+    {
+        continue;
+    }
+
+    foreach (string side in new[] { "managed", "plain" })
+    {
+        if (!read.TryGetValue($"{form}-{side}", out (Dictionary<string, double> Modules, Dictionary<string, double> Functions, double Total) measured))
+        {
+            continue;
+        }
+
+        Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{form}, {side} beyond bare: {measured.Total - bare.Total:F3} us a statement"));
+        foreach ((string key, double spent) in measured.Functions.Keys.Union(bare.Functions.Keys)
+            .Select(key => (key, measured.Functions.GetValueOrDefault(key) - bare.Functions.GetValueOrDefault(key)))
+            .OrderByDescending(pair => pair.Item2).Take(top))
+        {
+            Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"  {spent,8:F3} {key}"));
+        }
+    }
+}
+
+return 0;
