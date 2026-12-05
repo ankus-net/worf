@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using Ankus.Postgres;
@@ -163,8 +162,9 @@ internal static unsafe partial class DdlLock
     /// </summary>
     internal static PgLwLock<WorfFenceTable, WorfFence> Fences { get; } = new("worf_fences");
 
-    // Whether any fence is held, read without the lock before every write.
-    private static PgShared<WorfFenceCount> FenceCount { get; } = new("worf_fence_count");
+    // How many fences the node holds, which every write reads without the fences' lock, each read and change through
+    // its own lease on shared memory, as Ankus keeps a shared count.
+    private static PgAtomic<int> FenceCount { get; } = new("worf_fence_count");
 
     [PgNativeCallback(nameof(StatementTransactionEnded))]
     private static partial XactCallback StatementTransactionCallback { get; }
@@ -414,21 +414,7 @@ internal static unsafe partial class DdlLock
             return false;
         }
 
-        return Volatile.Read(ref *HeldCount()) == 0;
-    }
-
-    // Where shared memory counts the fences held, found once: reading the count through Ankus cost each write 1,700
-    // instructions.
-    private static int* s_heldCount;
-
-    private static int* HeldCount()
-    {
-        if (s_heldCount is null)
-        {
-            s_heldCount = (int*)FenceCount.Read(static (in shared) => (nint)Unsafe.AsPointer(ref Unsafe.AsRef(in shared.Held)));
-        }
-
-        return s_heldCount;
+        return FenceCount.Value == 0;
     }
 
     /// <summary>
@@ -803,7 +789,7 @@ internal static unsafe partial class DdlLock
     private static long[] OrphanedFences(uint originNode)
     {
         // A keeping session that ended marked its fences, as one whose process is gone.
-        if (Volatile.Read(ref *HeldCount()) == 0)
+        if (FenceCount.Value == 0)
         {
             return [];
         }
@@ -960,7 +946,7 @@ internal static unsafe partial class DdlLock
         }
 
         EnsureLoaded();
-        if (Volatile.Read(ref *HeldCount()) == 0)
+        if (FenceCount.Value == 0)
         {
             return;
         }
@@ -1082,7 +1068,7 @@ internal static unsafe partial class DdlLock
             table.Used -= released;
             table.Generation++;
             guard.Header = table;
-            _ = Interlocked.Add(ref *HeldCount(), -released);
+            _ = PgAtomic.Subtract(FenceCount, released);
         }
 
         return released;
@@ -1142,7 +1128,7 @@ internal static unsafe partial class DdlLock
                     if (fence.Id != 0)
                     {
                         table.Used--;
-                        _ = Interlocked.Decrement(ref *HeldCount());
+                        _ = PgAtomic.Decrement(FenceCount);
                     }
 
                     free = next;
@@ -1165,7 +1151,7 @@ internal static unsafe partial class DdlLock
                 BlocksWrites = blocksWrites,
             };
             table.Used++;
-            _ = Interlocked.Increment(ref *HeldCount());
+            _ = PgAtomic.Increment(FenceCount);
         }
 
         // A database with no fences can be read again at no risk, so a full cache forgets one.
