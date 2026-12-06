@@ -6970,6 +6970,7 @@ internal static partial class SequenceRangeGuard
             Verifies = verifies,
         };
         s_settled[(nint)planned] = kept;
+        BindToPlan(planned, kept);
         WorfLog.Debug1("kept a statement's draws to run it again");
         if (alone)
         {
@@ -6987,6 +6988,42 @@ internal static partial class SequenceRangeGuard
 
     // The longest text of a statement kept by its text.
     private const int MostKeptText = 4096;
+
+    // Binds what the guard kept of a statement to its plan, so that the entry goes as the memory the plan is in does:
+    // a callback in that memory removes it, unless another took its place meanwhile. A plan that runs again, as a
+    // PL/pgSQL statement's or a prepared statement's does, then finds the entry by its address alone, as no other plan
+    // can take that place while the entry stands. One whose memory had no room for the callback is checked by its text
+    // and nodes, as before.
+    private static unsafe void BindToPlan(PlannedStmt* planned, WorfSettledInsert kept)
+    {
+        ReadResetRegistrar();
+        MemoryContextData* memory = s_resetRegistrar is null ? null : NativeMethods.GetMemoryChunkContext(planned);
+        MemoryContextCallback* told = memory is null ? null : (MemoryContextCallback*)AllocZeroed(memory, (nuint)(sizeof(MemoryContextCallback) + (2 * sizeof(long))));
+        if (told is null)
+        {
+            return;
+        }
+
+        // The plan's address and the entry's number follow the callback in the same piece.
+        long* bound = (long*)(told + 1);
+        bound[0] = (long)planned;
+        bound[1] = kept.Number;
+        told->func = new MemoryContextCallbackFunction((delegate* unmanaged[Cdecl]<void*, void>)&PlanGone);
+        told->arg = bound;
+        s_resetRegistrar(memory, told);
+        kept.Bound = true;
+    }
+
+    // Removes the entry a plan's memory held, as the memory goes, unless another took its place.
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void PlanGone(void* arg)
+    {
+        long* bound = (long*)arg;
+        if (s_settled.TryGetValue((nint)bound[0], out WorfSettledInsert? kept) && kept.Number == bound[1])
+        {
+            _ = s_settled.Remove((nint)bound[0]);
+        }
+    }
 
     // Whether the last statement on its own that went by what the guard kept of it was found by its plan's shape, not
     // its text, so that the next is looked for by its shape first.
@@ -7469,7 +7506,15 @@ internal static partial class SequenceRangeGuard
         bool byShape = false;
         (nint Start, int Length, long Hash) text = default;
         bool textRead = false;
+        bool samePlan = false;
         if (s_settled.TryGetValue((nint)planned, out WorfSettledInsert? kept) && kept.Tree == (nint)planned->planTree &&
+            kept.Text == ((nint)queryDesc->sourceText, planned->stmt_location, planned->stmt_len) && kept.Bound)
+        {
+            // A plan the entry is bound to is the plan kept, as the entry goes with the plan's memory: a loop's statement
+            // finds it without its text read or its plan walked, which cost each iteration 1,100 instructions.
+            samePlan = true;
+        }
+        else if (kept is not null && kept.Tree == (nint)planned->planTree &&
             kept.Text == ((nint)queryDesc->sourceText, planned->stmt_location, planned->stmt_len))
         {
             text = ReadText((nint)queryDesc->sourceText, planned->stmt_location, planned->stmt_len);
@@ -7519,7 +7564,7 @@ internal static partial class SequenceRangeGuard
         }
 
         if (kept.Stamp != (s_tablesStamp, s_version, s_localVersion) || s_version < 0 || (s_fastSlot is null && kept.Draws.Length > 0) ||
-            (!byShape && !HasPlanNodes(planned->planTree, kept.Nodes)) ||
+            (!byShape && !samePlan && !HasPlanNodes(planned->planTree, kept.Nodes)) ||
             Volatile.Read(ref s_fastDraws[WorfFastDraws.Changes]) != s_changesRead || SequenceRanges.LocalVersion != s_localVersion ||
             s_gatingAfterAll || s_namingGrantors || s_countingDown || Worf.InOwnSql || s_gating.Count != 0 || s_gates.Count != 0 ||
             Quiet() || !ReferenceEquals(SearchPath(), kept.SearchPath))

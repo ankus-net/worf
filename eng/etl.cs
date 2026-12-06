@@ -1,8 +1,10 @@
 // Reads the traces profile.cs writes: for each, the CPU samples of the measured session's process, by module and by
-// function, as microseconds a statement, and for each form what the sides over a sequence in worf's database spent
-// beyond the side in the database without worf. worf's symbols come from the publication's PDB, PostgreSQL's from the
-// directories given, as a build from source writes them, and Windows' from Microsoft's symbol server. Where a frame
-// of PostgreSQL's has no symbol, it is told by the innermost function of worf's that called into it.
+// function, as microseconds a statement, or a row of a COPY, set against the session's batches' time untraced and
+// traced, and for each form what the sides over a sequence in worf's database spent beyond the side in the database
+// without worf. A trace whose processor time a statement is more than 5% off its untraced batches' time is marked, as
+// the trace then measures work of its own too. worf's symbols come from the publication's PDB, PostgreSQL's from the
+// directories given, as a build from source writes them, and Windows' from Microsoft's symbol server. Where a frame of
+// PostgreSQL's has no symbol, it is told by the innermost function of worf's that called into it.
 // Usage: dotnet run eng/etl.cs -- --traces <directory> --symbols <directories, apart by semicolons> [--top <count>]
 
 #:package Microsoft.Windows.EventTracing.Processing.All
@@ -43,6 +45,8 @@ foreach (string etl in Directory.EnumerateFiles(traces, "*.etl").Order(StringCom
     string[] told = (await File.ReadAllTextAsync(Path.ChangeExtension(etl, ".txt"))).Split(' ');
     int pid = int.Parse(told[0], CultureInfo.InvariantCulture);
     double statements = double.Parse(told[1], CultureInfo.InvariantCulture);
+    double untraced = told.Length > 2 ? double.Parse(told[2], CultureInfo.InvariantCulture) : double.NaN;
+    double tracedBatches = told.Length > 3 ? double.Parse(told[3], CultureInfo.InvariantCulture) : double.NaN;
     using ITraceProcessor trace = TraceProcessor.Create(etl, new TraceProcessorSettings { AllowLostEvents = true });
     IPendingResult<ICpuSampleDataSource> pendingSamples = trace.UseCpuSamplingData();
     IPendingResult<ISymbolDataSource> pendingSymbols = trace.UseSymbols();
@@ -92,7 +96,10 @@ foreach (string etl in Directory.EnumerateFiles(traces, "*.etl").Order(StringCom
     }
 
     read[name] = (modules, functions, total);
-    Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{name}: {total:F2} us a statement on the session's processor"));
+    string unit = name.StartsWith("copy", StringComparison.Ordinal) ? "row" : "statement";
+    string against = double.IsNaN(untraced) ? "" : string.Create(CultureInfo.InvariantCulture,
+        $", against {untraced:F3} us untraced and {tracedBatches:F3} traced a {unit} in its batches, {total / untraced:F3} times untraced{(Math.Abs((total / untraced) - 1) > 0.05 ? ", more than 5% off: the trace measures work of its own" : "")}");
+    Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{name}: {total:F3} us a {unit} on the session's processor{against}"));
     foreach ((string module, double spent) in modules.OrderByDescending(pair => pair.Value).Take(top))
     {
         Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"  {spent,8:F3} {module}"));
@@ -113,7 +120,7 @@ foreach (string form in read.Keys.Select(name => name[..name.IndexOf('-', String
             continue;
         }
 
-        Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{form}, {side} beyond bare: {measured.Total - bare.Total:F3} us a statement"));
+        Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{form}, {side} beyond bare: {measured.Total - bare.Total:F3} us a {(form == "copy" ? "row" : "statement")}"));
         foreach ((string key, double spent) in measured.Functions.Keys.Union(bare.Functions.Keys)
             .Select(key => (key, measured.Functions.GetValueOrDefault(key) - bare.Functions.GetValueOrDefault(key)))
             .OrderByDescending(pair => pair.Item2).Take(top))

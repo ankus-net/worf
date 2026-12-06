@@ -83,4 +83,17 @@ internal sealed class WorfSettledInsert
     /// from.
     /// </summary>
     internal (long Version, long Local) ReadyAt { get; set; } = (-1, -1);
+
+    /// <summary>
+    /// Gets the entry's number, which no other entry of the backend has.
+    /// </summary>
+    internal long Number { get; } = ++s_numbers;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the entry goes as the memory its plan is in does, so that its plan's
+    /// address finds it alone.
+    /// </summary>
+    internal bool Bound { get; set; }
+
+    private static long s_numbers;
 }

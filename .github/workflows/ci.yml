@@ -311,8 +311,12 @@ jobs:
             -c "CREATE SEQUENCE s1" -c "CREATE SEQUENCE plain_s" \
             -c "CREATE TABLE dt_s1 (id bigint DEFAULT nextval('s1'), v int, w bigint)" \
             -c "CREATE TABLE dt_plain_s (id bigint DEFAULT nextval('plain_s'), v int, w bigint)" \
-            -c "SELECT 1 FROM worf.enable_sequence_range('s1', participants := '{}', range_size := 100000000)"
-          psql -d bare -c "CREATE SEQUENCE plain_s" -c "CREATE TABLE dt_plain_s (id bigint DEFAULT nextval('plain_s'), v int, w bigint)"
+            -c "CREATE TABLE idt_s1 (id bigint GENERATED ALWAYS AS IDENTITY, v int)" \
+            -c "CREATE TABLE idt_plain_s (id bigint GENERATED ALWAYS AS IDENTITY, v int)" \
+            -c "SELECT 1 FROM worf.enable_sequence_range('s1', participants := '{}', range_size := 100000000)" \
+            -c "SELECT 1 FROM worf.enable_sequence_range('idt_s1_id_seq', participants := '{}', range_size := 1000000000)"
+          psql -d bare -c "CREATE SEQUENCE plain_s" -c "CREATE TABLE dt_plain_s (id bigint DEFAULT nextval('plain_s'), v int, w bigint)" \
+            -c "CREATE TABLE idt_plain_s (id bigint GENERATED ALWAYS AS IDENTITY, v int)"
           for i in $(seq 1 50); do [ "$(psql -d w -c "SELECT bool_and(state = 'active') FROM worf.sequence_ranges")" = t ] && break; sleep 0.2; done
 
       - name: Profile
