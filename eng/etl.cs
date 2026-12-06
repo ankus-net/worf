@@ -63,13 +63,23 @@ foreach (string etl in Directory.EnumerateFiles(traces, "*.etl").Order(StringCom
         string module = sample.Image?.FileName ?? "?";
         string function = sample.TopStackFrame.Symbol?.FunctionName ?? "?";
 
-        // PostgreSQL's packages ship no symbols, so its frames are told by the innermost function of worf's that called
-        // into it, where one did.
-        if (function == "?" && sample.Stack is not null)
+        // A frame with no symbol, as PostgreSQL's where its build wrote none, is told by the innermost function of
+        // worf's that called into it, and the kernel's work by the innermost function in the process that entered it,
+        // as a system call or a fault does.
+        bool kernel = module.EndsWith(".sys", StringComparison.OrdinalIgnoreCase) || module.Equals("ntoskrnl.exe", StringComparison.OrdinalIgnoreCase);
+        if ((function == "?" || kernel) && sample.Stack is not null)
         {
             foreach (Microsoft.Windows.EventTracing.Symbols.StackFrame frame in sample.Stack.Frames)
             {
-                if (frame.Image?.FileName is "worf.dll" && frame.Symbol?.FunctionName is { } caller)
+                string? image = frame.Image?.FileName;
+                if (kernel && image is not null && !image.EndsWith(".sys", StringComparison.OrdinalIgnoreCase) &&
+                    !image.Equals("ntoskrnl.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    function = $"{function} under {image}!{frame.Symbol?.FunctionName ?? "?"}";
+                    break;
+                }
+
+                if (!kernel && image is "worf.dll" && frame.Symbol?.FunctionName is { } caller)
                 {
                     function = $"? under {caller}";
                     break;

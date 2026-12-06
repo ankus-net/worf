@@ -330,6 +330,8 @@ jobs:
             artifacts/profile/
             src/Worf/bin/ankus/pg18/win-x64/Release/worf.dll
             src/Worf/bin/ankus/pg18/win-x64/Release/worf.pdb
+            ${{ runner.temp }}/postgresql-symbols/bin/*.pdb
+            ${{ runner.temp }}/postgresql-symbols/bin/*.exe
             ${{ runner.temp }}/profile-server.log
           if-no-files-found: ignore
           retention-days: 7
