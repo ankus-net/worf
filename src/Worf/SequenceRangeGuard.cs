@@ -347,11 +347,21 @@ internal static partial class SequenceRangeGuard
     // all of a session's memory after every statement, which costs each statement for every kilobyte kept.
     private const long IdleTransactions = 16;
 
+    // Whether the backend keeps nothing that it lets go after IdleTransactions transactions that don't need it, so that it
+    // needn't count them: it counts from the transaction that first keeps something, as a condition's or a relation's use
+    // notes the count then. Counting each transaction cost SELECT 1 96 instructions and the new-text INSERT 233.
+    private static bool KeepsNothingToLetGo => s_conditions.Count == 0 && !Worf.HoldsReadRelations;
+
     // Counts the transactions statements start in, as one starts outside any other, and lets go of what the backend
     // keeps for statements that haven't needed it for a while: the conditions built for tables' rows, and PostgreSQL's
     // cache entries of the relations read. No statement runs one of the conditions then.
     private static void CountTransaction()
     {
+        if (KeepsNothingToLetGo)
+        {
+            return;
+        }
+
         uint transaction = Lxid();
         if (transaction == s_transactionSeen || s_starting.Count > 0 || s_scopes.Count > 0 || Within())
         {
@@ -1795,6 +1805,80 @@ internal static partial class SequenceRangeGuard
         return s_sequences.ContainsKey(seqoid);
     }
 
+    /// <summary>
+    /// Checks, as a statement starts while the guard follows no other, whether worf manages no sequence in this backend's
+    /// database, as the blocks it read say while no change to them has been told since, so that the statement can draw
+    /// no managed value and the guard may leave it alone without reading its plan: a SELECT, INSERT, UPDATE or DELETE
+    /// without a data-modifying WITH, as <see cref="Unfollowed"/> leaves alone, outside worf's own SQL and an
+    /// extension's script, on a primary, outside a parallel worker. A backend that hasn't read the blocks, or whose read
+    /// a change made stale, reads them again with scans that let their locks go as they close. A statement that writes
+    /// holds off worf's drop for its transaction, as a followed one that writes a guarded table does.
+    /// </summary>
+    /// <param name="queryDesc">The statement.</param>
+    /// <param name="eflags">The executor's flags.</param>
+    /// <returns>Whether worf manages none.</returns>
+    internal static unsafe bool ManagesNone(QueryDesc* queryDesc, int eflags)
+    {
+        const int ExplainOnly = 0x0001;
+        PlannedStmt* planned = queryDesc->plannedstmt;
+        if (planned is null || (eflags & ExplainOnly) != 0 || planned->hasModifyingCTE || Worf.InOwnSql ||
+            planned->commandType is not (CmdType.CMD_SELECT or CmdType.CMD_INSERT or CmdType.CMD_UPDATE or CmdType.CMD_DELETE))
+        {
+            return false;
+        }
+
+        if (!ReadAsLastRead())
+        {
+            ReadGlobals();
+            if ((s_creatingExtension is not null ? *s_creatingExtension : NativeGlobals.creating_extension) || SequenceRanges.Recovering() || ParallelWorker())
+            {
+                return false;
+            }
+
+            bool releases = Worf.ReleasesReads;
+            Worf.ReleasesReads = true;
+            try
+            {
+                Reload();
+            }
+            finally
+            {
+                Worf.ReleasesReads = releases;
+            }
+
+        }
+
+        if (s_sequences.Count != 0)
+        {
+            return false;
+        }
+
+        if (planned->commandType != CmdType.CMD_SELECT && !HeldOffWithoutLock())
+        {
+            HoldOffWorfDrop(DdlLock.WrittenTables(queryDesc, eflags));
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Has the guard leave a statement alone without reading its plan, as one in a database where worf manages no
+    /// sequence, whose calls may start as it starts and as it runs, and whose calls of nextval the guard passes.
+    /// </summary>
+    internal static void LeaveAlone()
+    {
+        UnfollowedCalls = true;
+        DrawsAsItRuns = false;
+    }
+
+    // Whether the blocks this backend read say worf manages no sequence in its database, while no change to them has
+    // been told since.
+    private static bool ManagesNoneAsRead() => s_sequences.Count == 0 && ReadAsLastRead();
+
+    // Whether this backend read the blocks, and no change to them has been told since.
+    private static unsafe bool ReadAsLastRead()
+        => s_version >= 0 && Volatile.Read(ref Shared()[WorfFastDraws.Changes]) == s_changesRead && SequenceRanges.LocalVersion == s_localVersion;
+
     // The deepest Unfollowed reads a plan and its expressions, past which it follows the statement.
     private const int DeepestPlain = 256;
 
@@ -2420,6 +2504,11 @@ internal static partial class SequenceRangeGuard
     internal static void CountUnfollowed()
     {
         // A statement the guard leaves alone starts outside every scope and statement the guard follows.
+        if (KeepsNothingToLetGo)
+        {
+            return;
+        }
+
         uint transaction = Lxid();
         if (transaction != s_transactionSeen && s_commandDepth == 0 && s_starting.Count == 0)
         {
@@ -2444,7 +2533,7 @@ internal static partial class SequenceRangeGuard
     internal static unsafe void EndStatement(QueryDesc* queryDesc)
     {
         // A statement that went by what the guard kept of it left nothing but its brackets.
-        if (s_settledRunning.Count != 0 && s_settledRunning.Remove((nint)queryDesc))
+        if (StopsRunningSettled((nint)queryDesc))
         {
             ReturnBrackets((nint)queryDesc);
             return;
@@ -3932,7 +4021,7 @@ internal static partial class SequenceRangeGuard
         uint relid = written->ri_RelationDesc->rd_id;
         int count = triggers->numtriggers;
         ulong mask = 0;
-        if (count <= 64 && s_bareGuards.TryGetValue(relid, out (long Stamp, int Count, ulong Mask) seen) && seen.Stamp == s_tablesStamp && seen.Count == count)
+        if (count <= 64 && s_bareGuards.TryGetValue(relid, out (long Stamp, int Count, ulong Mask, nint Table) seen) && seen.Stamp == s_tablesStamp && seen.Count == count)
         {
             mask = seen.Mask;
         }
@@ -3953,7 +4042,7 @@ internal static partial class SequenceRangeGuard
                 s_bareGuards.Clear();
             }
 
-            s_bareGuards[relid] = (s_tablesStamp, count, mask);
+            s_bareGuards[relid] = (s_tablesStamp, count, mask, (nint)written->ri_RelationDesc);
         }
 
         if (mask == 0)
@@ -4041,7 +4130,120 @@ internal static partial class SequenceRangeGuard
 
     // Which of each table's triggers are the guard's, as AttachGuards found them, until a table changes, with the
     // number of triggers the table had.
-    private static readonly Dictionary<uint, (long Stamp, int Count, ulong Mask)> s_bareGuards = [];
+    // The table's entry in PostgreSQL's cache of relations is kept with them, which stays where it is until this
+    // backend hears of a change to a table, as the cache frees or builds an entry again only for a change it hears of.
+    private static readonly Dictionary<uint, (long Stamp, int Count, ulong Mask, nint Table)> s_bareGuards = [];
+
+    /// <summary>
+    /// Has PostgreSQL see no trigger on the table an INSERT that goes by what the guard kept of it writes, while its plan
+    /// starts, where every trigger the table has is the guard's own and the statement's rows take the guarded columns'
+    /// values from their defaults, so that the statement has the guard's triggers do nothing, as AttachGuards would
+    /// have them: PostgreSQL copied the table's triggers, names and arguments for each statement and freed the copy as
+    /// it ended, which cost a one-row INSERT 1,416 instructions. The table's own entry in PostgreSQL's cache of relations
+    /// holds no triggers until <see cref="ShowGuards"/>, which a change to the table that this backend hears of
+    /// meanwhile leaves alone, as the cache then frees the entry or builds it again.
+    /// </summary>
+    /// <param name="queryDesc">The statement.</param>
+    /// <returns>Whether it hid them, so that ShowGuards is to show them again.</returns>
+    internal static unsafe bool HideGuards(QueryDesc* queryDesc)
+    {
+        WorfSettledInsert? kept = s_settledStarting.Query == (nint)queryDesc ? s_settledStarting.Insert : null;
+        PlannedStmt* planned = queryDesc->plannedstmt;
+        if (kept is null || kept.Verifies != 0 || kept.Draws.Length == 0 || s_hiddenTable != 0 || queryDesc->operation != CmdType.CMD_INSERT ||
+            planned is null || planned->planTree is null || planned->planTree->type != NodeTag.T_ModifyTable || planned->rtable is null)
+        {
+            return false;
+        }
+
+        ModifyTable* modify = (ModifyTable*)planned->planTree;
+        if (modify->rootRelation != 0 || modify->onConflictAction != OnConflictAction.ONCONFLICT_NONE || modify->resultRelations is null ||
+            modify->resultRelations->length != 1)
+        {
+            return false;
+        }
+
+        int index = modify->resultRelations->elements[0].int_value;
+        if (index < 1 || index > planned->rtable->length)
+        {
+            return false;
+        }
+
+        // The table last found so is taken as it was while no table has changed, without its lookup.
+        uint relid = ((RangeTblEntry*)planned->rtable->elements[index - 1].ptr_value)->relid;
+        RelationData* table;
+        if (relid == s_bareTable.Relid && s_bareTable.Stamp == s_tablesStamp)
+        {
+            table = (RelationData*)s_bareTable.Table;
+        }
+        else
+        {
+            if (!s_bareGuards.TryGetValue(relid, out (long Stamp, int Count, ulong Mask, nint Table) seen) || seen.Stamp != s_tablesStamp ||
+                seen.Count is < 1 or > 64 || seen.Mask != (seen.Count == 64 ? ulong.MaxValue : (1UL << seen.Count) - 1) || seen.Table == 0)
+            {
+                return false;
+            }
+
+            table = (RelationData*)seen.Table;
+            if (table->rd_id != relid || table->trigdesc is null || table->trigdesc->numtriggers != seen.Count || table->rd_rel is null ||
+                table->rd_rel->relkind != (sbyte)'r' || table->rd_rel->relispartition)
+            {
+                return false;
+            }
+
+            s_bareTable = (relid, s_tablesStamp, seen.Table);
+        }
+
+        if (table->trigdesc is null)
+        {
+            return false;
+        }
+
+        s_hiddenTable = (nint)table;
+        s_hiddenRelid = relid;
+        s_hiddenTriggers = (nint)table->trigdesc;
+        s_hiddenGone = false;
+        table->trigdesc = null;
+        return true;
+    }
+
+    /// <summary>
+    /// Gives the table <see cref="HideGuards"/> hid the triggers of its triggers again, as its plan has started, or failed
+    /// to, unless this backend heard of a change to the table meanwhile, when the cache freed the entry or built it
+    /// again with triggers of its own, and frees those it hid, which nothing holds.
+    /// </summary>
+    internal static unsafe void ShowGuards()
+    {
+        RelationData* table = (RelationData*)s_hiddenTable;
+        TriggerDesc* triggers = (TriggerDesc*)s_hiddenTriggers;
+        bool gone = s_hiddenGone;
+        s_hiddenTable = 0;
+        s_hiddenRelid = 0;
+        s_hiddenTriggers = 0;
+        s_hiddenGone = false;
+        if (table is null)
+        {
+            return;
+        }
+
+        if (!gone)
+        {
+            table->trigdesc = triggers;
+        }
+        else
+        {
+            NativeMethods.FreeTriggerDesc(triggers);
+        }
+    }
+
+    // The table HideGuards last found every trigger of the guard's on, while no table changed since.
+    private static (uint Relid, long Stamp, nint Table) s_bareTable = (0, -1, 0);
+
+    // The table whose triggers HideGuards hid, its id, its triggers, and whether this backend heard of a change to it
+    // since.
+    private static nint s_hiddenTable;
+    private static uint s_hiddenRelid;
+    private static nint s_hiddenTriggers;
+    private static bool s_hiddenGone;
 
     // Has a statement's copy of a table's triggers take on one more of the guard's, like one the table has, of a
     // type and with a condition given, after all the others.
@@ -5309,7 +5511,7 @@ internal static partial class SequenceRangeGuard
         bracket->CheckedAt = -1;
         bracket->CheckingAt = -1;
         bracket->Compiled = true;
-        bracket->Unchecks = UncheckedDraw(state, own, seqoid, out bracket->Unchecked);
+        bracket->Unchecks = UncheckedDraw(state, own, seqoid, false, out bracket->Unchecked);
         bracket->Unchecked.opcode = (long)ExprEvalOp.EEOP_NEXTVALUEEXPR;
         ExprEvalStep* steps = state->steps;
         const int Added = CompiledBracketSteps - 1;
@@ -5363,7 +5565,19 @@ internal static partial class SequenceRangeGuard
     // What each kind of step seen so far does, by how an expression's state marks it, which is the same for every
     // state of the backend: asked of PostgreSQL once for each, as a call into it for every step of every statement's
     // expressions costs more than the rest of what worf does with them.
-    private static readonly Dictionary<long, ExprEvalOp> s_stepKinds = [];
+    // The kinds are kept in a table of their own, each at a place its code gives, which a step's code finds at once:
+    // the dictionary's lookups cost a kept statement's two 186 instructions.
+    private const int StepKindPlaces = 256;
+    private static readonly long[] s_stepKindCodes = UnknownStepCodes();
+    private static readonly ExprEvalOp[] s_stepKinds = new ExprEvalOp[StepKindPlaces];
+
+    // A table of step codes with none in it: no code is negative.
+    private static long[] UnknownStepCodes()
+    {
+        long[] codes = new long[StepKindPlaces];
+        Array.Fill(codes, -1L);
+        return codes;
+    }
 
     private static unsafe ExprEvalOp StepKind(ExprState* state, ExprEvalStep* step)
     {
@@ -5373,12 +5587,19 @@ internal static partial class SequenceRangeGuard
             return NativeMethods.ExecEvalStepOp(state, step);
         }
 
-        if (!s_stepKinds.TryGetValue(step->opcode, out ExprEvalOp kind))
+        // A code is the kind itself where the server's interpreter jumps by a table, as one built with MSVC does, and
+        // otherwise the address of the interpreter's work for the kind, whose lowest bits tell kinds apart less than
+        // those above them. A kind whose place another's took is asked of PostgreSQL again.
+        long code = step->opcode;
+        int place = (ulong)code < StepKindPlaces ? (int)code : (int)(((ulong)code >> 4) ^ ((ulong)code >> 12)) & (StepKindPlaces - 1);
+        if (s_stepKindCodes[place] == code)
         {
-            kind = NativeMethods.ExecEvalStepOp(state, step);
-            s_stepKinds[step->opcode] = kind;
+            return s_stepKinds[place];
         }
 
+        ExprEvalOp kind = NativeMethods.ExecEvalStepOp(state, step);
+        s_stepKindCodes[place] = code;
+        s_stepKinds[place] = kind;
         return kind;
     }
 
@@ -6229,6 +6450,7 @@ internal static partial class SequenceRangeGuard
     private static long s_valueCode;
     private static long s_uncheckedCode;
     private static nint s_interpreter;
+    private static nint s_checksFirst;
     private static bool s_stepCodesRead;
 
     // PostgreSQL's GetUserId, called straight from the step before a bracketed draw: it reads one value and can't
@@ -6282,6 +6504,7 @@ internal static partial class SequenceRangeGuard
             s_valueCode = made->steps[2].opcode;
             s_uncheckedCode = made->steps[3].opcode;
             s_interpreter = (nint)made->evalfunc_private;
+            s_checksFirst = (nint)made->evalfunc.DangerousGetAddress();
             s_currentUser = NativeLibrary.TryGetExport(NativeLibrary.GetMainProgramHandle(), "GetUserId", out nint currentUser)
                 ? (delegate* unmanaged[Cdecl, SuppressGCTransition]<uint>)currentUser : null;
             NativeMethods.pfree(made->steps);
@@ -6459,7 +6682,7 @@ internal static partial class SequenceRangeGuard
 
     // Puts a bracket's two steps around the draw at a step of an expression, which has room for them, and leaves
     // the draw in the form that goes through the guard.
-    private static unsafe nint PutBracket(ExprState* state, int index, uint seqoid, ExprEvalStep own, ExprEvalStep guarded, bool jumps)
+    private static unsafe nint PutBracket(ExprState* state, int index, uint seqoid, ExprEvalStep own, ExprEvalStep guarded, bool jumps, bool constant = false)
     {
         WorfDrawBracket* bracket = s_freeBrackets.Count > 0 ? (WorfDrawBracket*)s_freeBrackets.Pop() : (WorfDrawBracket*)NativeMemory.Alloc((nuint)sizeof(WorfDrawBracket));
         *bracket = default;
@@ -6469,7 +6692,7 @@ internal static partial class SequenceRangeGuard
         bracket->Guarded = guarded;
         bracket->CheckedAt = -1;
         bracket->CheckingAt = -1;
-        bracket->Unchecks = UncheckedDraw(state, own, seqoid, out bracket->Unchecked);
+        bracket->Unchecks = UncheckedDraw(state, own, seqoid, constant, out bracket->Unchecked);
 
         ExprEvalStep* steps = state->steps;
         Buffer.MemoryCopy(&steps[index + 1], &steps[index + 3], (long)(state->steps_alloc - index - 3) * sizeof(ExprEvalStep),
@@ -6497,7 +6720,7 @@ internal static partial class SequenceRangeGuard
     // Gives the form of a draw's own step that checks no privilege, the step PostgreSQL draws an identity column's
     // value with, which draws as nextval does: for a default's call of nextval that names its sequence with a
     // constant, in a step that counts no calls, where the server gives the address of its GetUserId.
-    private static unsafe bool UncheckedDraw(ExprState* state, ExprEvalStep own, uint seqoid, out ExprEvalStep without)
+    private static unsafe bool UncheckedDraw(ExprState* state, ExprEvalStep own, uint seqoid, bool constant, out ExprEvalStep without)
     {
         without = default;
         if (s_uncheckedCode == 0 || s_currentUser is null || s_nextval == 0 || (nint)own.d.func.fn_addr.DangerousGetAddress() != s_nextval)
@@ -6517,8 +6740,9 @@ internal static partial class SequenceRangeGuard
             return false;
         }
 
-        // A step that works the sequence out as the expression runs writes it where the call reads it.
-        for (int i = 0; i < state->steps_len; i++)
+        // A step that works the sequence out as the expression runs writes it where the call reads it. A kept
+        // statement's call that named a constant names one again.
+        for (int i = 0; !constant && i < state->steps_len; i++)
         {
             if (state->steps[i].resvalue == &named->value)
             {
@@ -6533,6 +6757,25 @@ internal static partial class SequenceRangeGuard
         without.d.nextvalueexpr.seqid = seqoid;
         without.d.nextvalueexpr.seqtypid = BigintOid;
         return true;
+    }
+
+    // Whether the bracket of a sequence's draw at a step of an expression's state, where the brackets of the draws
+    // before it moved it, found that no step writes the sequence its draw's call names, so that the call's form that
+    // checks no privilege serves: its call names a constant, as a kept shape that names its sequence by a regclass
+    // constant does, and the same text does again.
+    private static unsafe bool ConstantlyNamed(nint state, int index, uint seqoid)
+    {
+        ExprState* expression = (ExprState*)state;
+        if (index < 0 || index >= expression->steps_len)
+        {
+            return false;
+        }
+
+        ExprEvalStep* step = &expression->steps[index];
+        return step->opcode == s_callbackCode &&
+            (nint)step->d.cparam.paramfunc.DangerousGetAddress() == (nint)(delegate* unmanaged[Cdecl]<ExprState*, ExprEvalStep*, ExprContext*, void>)&DrawStep &&
+            step->d.cparam.paramarg is not null && ((WorfDrawBracket*)step->d.cparam.paramarg)->Seqoid == seqoid &&
+            ((WorfDrawBracket*)step->d.cparam.paramarg)->Unchecks && !((WorfDrawBracket*)step->d.cparam.paramarg)->Compiled;
     }
 
     // The form a bracketed draw that may go on at once takes. PostgreSQL's own call checks each time that the user
@@ -6704,6 +6947,7 @@ internal static partial class SequenceRangeGuard
             s_settled.Clear();
             s_settledByText.Clear();
             s_settledByShape.Clear();
+            s_lastByShape = null;
         }
 
         // A statement on its own is kept by its text too, as the client sends it again and PostgreSQL plans it anew.
@@ -6719,9 +6963,10 @@ internal static partial class SequenceRangeGuard
             Hash = hash,
             Stamp = (s_tablesStamp, s_version, s_localVersion),
             SearchPath = SearchPath(),
-            Draws = [.. s_drawsBracketed.OrderByDescending(draw => draw.Step).Select(draw => (draw.Step, draw.Seqoid, draw.Identity))],
+            Draws = [.. s_drawsBracketed.OrderByDescending(draw => draw.Step).Select(draw => (draw.Step, draw.Seqoid, draw.Identity, ConstantlyNamed(draw.State, draw.Step + (2 * s_drawsBracketed.Count(other => other.Step < draw.Step)), draw.Seqoid)))],
             Nodes = PlanNodes(planned->planTree),
             Jumps = rows->ps_ProjInfo is not null && HasJumps(&rows->ps_ProjInfo->pi_state),
+            ReadsColumns = rows->ps_ProjInfo is null || ReadsColumns(&rows->ps_ProjInfo->pi_state),
             Verifies = verifies,
         };
         s_settled[(nint)planned] = kept;
@@ -6734,11 +6979,18 @@ internal static partial class SequenceRangeGuard
         if (shape is not null)
         {
             s_settledByShape[ShapeHash(shape)] = kept;
+
+            // The entry it replaces, if any, is the last found no more, as the next statement of its shape goes by this.
+            s_lastByShape = kept;
         }
     }
 
     // The longest text of a statement kept by its text.
     private const int MostKeptText = 4096;
+
+    // Whether the last statement on its own that went by what the guard kept of it was found by its plan's shape, not
+    // its text, so that the next is looked for by its shape first.
+    private static bool s_foundByShape;
 
     // What the guard kept of a statement on its own with the same text, as ReadText read it, or null.
     private static unsafe WorfSettledInsert? KeptByText((nint Start, int Length, long Hash) text)
@@ -6746,10 +6998,40 @@ internal static partial class SequenceRangeGuard
             s_settledByText.TryGetValue(text.Hash, out WorfSettledInsert? kept) &&
             kept.Bytes is not null && new ReadOnlySpan<byte>((byte*)text.Start, text.Length).SequenceEqual(kept.Bytes) ? kept : null;
 
-    // What the guard kept of a statement on its own whose plan has the same shape, or null.
+    // What the guard kept of a statement on its own whose plan has the same shape, or null. The shape is set against
+    // the one the last statement found by its shape had, as statements of one shape tend to come one after another,
+    // and written and looked up by its hash only where it differs: writing it, its hash, the lookup and the comparison
+    // after it cost each such statement 300 instructions.
     private static unsafe WorfSettledInsert? KeptByShape(QueryDesc* queryDesc)
-        => s_settledByShape.Count > 0 && ShapeInto(queryDesc) &&
-            s_settledByShape.TryGetValue((long)s_shapeHash, out WorfSettledInsert? kept) && kept.Shape is not null && Shape.SequenceEqual(kept.Shape) ? kept : null;
+    {
+        if (s_settledByShape.Count == 0)
+        {
+            return null;
+        }
+
+        WorfSettledInsert? last = s_lastByShape;
+        if (last?.Shape is { } lastShape)
+        {
+            WorfShapeMatcher matcher = new(lastShape);
+            if (ShapeInto(queryDesc, ref matcher) && matcher.Matches)
+            {
+                return last;
+            }
+        }
+
+        if (!ShapeInto(queryDesc))
+        {
+            return null;
+        }
+
+        WorfSettledInsert? kept = s_settledByShape.TryGetValue(ShapeHash(Shape), out WorfSettledInsert? found) && found.Shape is not null &&
+            Shape.SequenceEqual(found.Shape) ? found : null;
+        s_lastByShape = kept ?? last;
+        return kept;
+    }
+
+    // What the last statement found by its shape went by, which the next is set against first.
+    private static WorfSettledInsert? s_lastByShape;
 
     // The node whose expression works out the one row a statement the guard keeps writes or gives: an INSERT's rows,
     // or a SELECT's own node.
@@ -6840,36 +7122,30 @@ internal static partial class SequenceRangeGuard
     private static long[] s_shape = new long[256];
     private static int s_shapeLength;
 
-    // The shape last written, and its hash, as ShapeHash gives it, which Put works out as it writes each word, so that a
-    // statement walks its shape once.
+    // The shape last written.
     private static ReadOnlySpan<long> Shape => new(s_shape, 0, s_shapeLength);
-    private static ulong s_shapeHash;
 
-    // Writes a word of a shape.
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Put(long word)
-    {
-        if (s_shapeLength == s_shape.Length)
-        {
-            Array.Resize(ref s_shape, s_shape.Length * 2);
-        }
-
-        s_shape[s_shapeLength++] = word;
-        s_shapeHash = (s_shapeHash ^ (ulong)word) * 1099511628211;
-    }
-
-    // Writes a plan's shape, as ShapeOf takes it, or tells that the plan has none.
+    // Writes a plan's shape, as ShapeOf takes it, or tells that the plan has none. The walk writes through a writer on
+    // its stack, which holds the words where s_shape kept them.
     private static unsafe bool ShapeInto(QueryDesc* query)
     {
-        s_shapeLength = 0;
-        s_shapeHash = 14695981039346656037;
+        WorfShapeWriter shape = new(s_shape);
+        bool shaped = ShapeInto(query, ref shape);
+        s_shape = shape.Words;
+        s_shapeLength = shaped ? shape.Length : 0;
+        return shaped;
+    }
+
+    private static unsafe bool ShapeInto<TSink>(QueryDesc* query, ref TSink shape)
+        where TSink : IWorfShapeSink, allows ref struct
+    {
         PlannedStmt* planned = query->plannedstmt;
         if (planned is null)
         {
             return false;
         }
 
-        Put((long)planned->commandType);
+        shape.Put((long)planned->commandType);
         Plan* rows;
         if (query->operation == CmdType.CMD_INSERT)
         {
@@ -6882,14 +7158,13 @@ internal static partial class SequenceRangeGuard
             rows = InsertRows(planned->planTree);
             if (rows != planned->planTree->lefttree)
             {
-                Put((long)NodeTag.T_SubqueryScan);
                 List* passed = planned->planTree->lefttree->targetlist;
+                shape.Put((long)NodeTag.T_SubqueryScan, passed is null ? 0 : passed->length);
                 for (int i = 0; passed is not null && i < passed->length; i++)
                 {
                     TargetEntry* entry = (TargetEntry*)passed->elements[i].ptr_value;
-                    Put(entry->resno);
-                    Put(entry->resjunk ? 1 : 0);
-                    if (!ShapeOfValue((Node*)entry->expr, 0))
+                    shape.Put(entry->resno, entry->resjunk ? 1 : 0);
+                    if (!ShapeOfValue((Node*)entry->expr, 0, ref shape))
                     {
                         return false;
                     }
@@ -6904,7 +7179,7 @@ internal static partial class SequenceRangeGuard
                 return false;
             }
 
-            Put(modify->rootRelation);
+            shape.Put(modify->rootRelation, modify->resultRelations->length);
             for (int i = 0; i < modify->resultRelations->length; i++)
             {
                 int index = modify->resultRelations->elements[i].int_value;
@@ -6913,7 +7188,7 @@ internal static partial class SequenceRangeGuard
                     return false;
                 }
 
-                Put(((RangeTblEntry*)planned->rtable->elements[index - 1].ptr_value)->relid);
+                shape.Put(((RangeTblEntry*)planned->rtable->elements[index - 1].ptr_value)->relid);
             }
         }
         else if (query->operation == CmdType.CMD_SELECT && SelectsRows(planned))
@@ -6925,7 +7200,7 @@ internal static partial class SequenceRangeGuard
             return false;
         }
 
-        if (!ShapeOfPlan(rows))
+        if (!ShapeOfPlan(rows, ref shape))
         {
             return false;
         }
@@ -6936,14 +7211,15 @@ internal static partial class SequenceRangeGuard
     // Adds the shape of the node that works a statement's rows out to a plan's, as ShapeOf takes it, or tells that the
     // node isn't one ShapeOf reads: a Result of one row, a function's rows or a VALUES list's, each with plain values
     // and conditions.
-    private static unsafe bool ShapeOfPlan(Plan* rows)
+    private static unsafe bool ShapeOfPlan<TSink>(Plan* rows, ref TSink shape)
+        where TSink : IWorfShapeSink, allows ref struct
     {
         if (rows->lefttree is not null || rows->righttree is not null || rows->initPlan is not null)
         {
             return false;
         }
 
-        Put((long)rows->type);
+        shape.Put((long)rows->type, rows->qual is null ? 0 : rows->qual->length);
         switch (rows->type)
         {
             case NodeTag.T_Result:
@@ -6955,14 +7231,13 @@ internal static partial class SequenceRangeGuard
                 break;
             case NodeTag.T_FunctionScan:
                 FunctionScan* scan = (FunctionScan*)rows;
-                Put(scan->scan.scanrelid);
-                Put(scan->funcordinality ? 1 : 0);
-                Put(scan->functions is null ? 0 : scan->functions->length);
+                shape.Put(scan->scan.scanrelid, scan->funcordinality ? 1 : 0);
+                shape.Put(scan->functions is null ? 0 : scan->functions->length);
                 for (int i = 0; scan->functions is not null && i < scan->functions->length; i++)
                 {
                     RangeTblFunction* function = (RangeTblFunction*)scan->functions->elements[i].ptr_value;
-                    Put(function->funccolcount);
-                    if (function->funccolnames is not null || !ShapeOfValue(function->funcexpr, 0))
+                    shape.Put(function->funccolcount);
+                    if (function->funccolnames is not null || !ShapeOfValue(function->funcexpr, 0, ref shape))
                     {
                         return false;
                     }
@@ -6971,15 +7246,14 @@ internal static partial class SequenceRangeGuard
                 break;
             case NodeTag.T_ValuesScan:
                 ValuesScan* values = (ValuesScan*)rows;
-                Put(values->scan.scanrelid);
-                Put(values->values_lists is null ? 0 : values->values_lists->length);
+                shape.Put(values->scan.scanrelid, values->values_lists is null ? 0 : values->values_lists->length);
                 for (int i = 0; values->values_lists is not null && i < values->values_lists->length; i++)
                 {
                     List* row = (List*)values->values_lists->elements[i].ptr_value;
-                    Put(row is null ? 0 : row->length);
+                    shape.Put(row is null ? 0 : row->length);
                     for (int j = 0; row is not null && j < row->length; j++)
                     {
-                        if (!ShapeOfValue((Node*)row->elements[j].ptr_value, 0))
+                        if (!ShapeOfValue((Node*)row->elements[j].ptr_value, 0, ref shape))
                         {
                             return false;
                         }
@@ -6991,21 +7265,20 @@ internal static partial class SequenceRangeGuard
                 return false;
         }
 
-        Put(rows->qual is null ? 0 : rows->qual->length);
         for (int i = 0; rows->qual is not null && i < rows->qual->length; i++)
         {
-            if (!ShapeOfValue((Node*)rows->qual->elements[i].ptr_value, 0))
+            if (!ShapeOfValue((Node*)rows->qual->elements[i].ptr_value, 0, ref shape))
             {
                 return false;
             }
         }
 
+        shape.Put(rows->targetlist is null ? 0 : rows->targetlist->length);
         for (int i = 0; rows->targetlist is not null && i < rows->targetlist->length; i++)
         {
             TargetEntry* entry = (TargetEntry*)rows->targetlist->elements[i].ptr_value;
-            Put(entry->resno);
-            Put(entry->resjunk ? 1 : 0);
-            if (!ShapeOfValue((Node*)entry->expr, 0))
+            shape.Put(entry->resno, entry->resjunk ? 1 : 0);
+            if (!ShapeOfValue((Node*)entry->expr, 0, ref shape))
             {
                 return false;
             }
@@ -7014,65 +7287,62 @@ internal static partial class SequenceRangeGuard
         return true;
     }
 
-    // Adds a plain value's shape to a plan's, as ShapeOf takes it, or tells that the value isn't plain.
-    private static unsafe bool ShapeOfValue(Node* value, int depth)
+    // Adds a plain value's shape to a plan's, as ShapeOf takes it, or tells that the value isn't plain. Each word holds
+    // the node's kind with a value of it, or two of its values.
+    private static unsafe bool ShapeOfValue<TSink>(Node* value, int depth, ref TSink shape)
+        where TSink : IWorfShapeSink, allows ref struct
     {
         if (value is null || depth > 32)
         {
             return false;
         }
 
-        Put((long)value->type);
+        long kind = (long)value->type;
         List* args;
         switch (value->type)
         {
             case NodeTag.T_Const:
                 Const* constant = (Const*)value;
-                Put(constant->consttype);
-                Put(constant->consttypmod);
-                Put(constant->constisnull ? 1 : 0);
+                shape.Put(kind, constant->constisnull ? 1 : 0);
+                shape.Put(constant->consttype, constant->consttypmod);
                 if (constant->consttype is RegclassOid or ObjectIdOid && !constant->constisnull)
                 {
-                    Put((long)constant->constvalue);
+                    shape.Put((long)constant->constvalue);
                 }
 
                 return true;
             case NodeTag.T_Param:
                 Param* parameter = (Param*)value;
-                Put((long)parameter->paramkind);
-                Put(parameter->paramid);
-                Put(parameter->paramtype);
-                Put(parameter->paramtypmod);
+                shape.Put(kind, (long)parameter->paramkind);
+                shape.Put(parameter->paramid, parameter->paramtype);
+                shape.Put(parameter->paramtypmod);
                 return true;
             case NodeTag.T_NextValueExpr:
-                Put(((NextValueExpr*)value)->seqid);
-                Put(((NextValueExpr*)value)->typeId);
+                shape.Put(kind);
+                shape.Put(((NextValueExpr*)value)->seqid, ((NextValueExpr*)value)->typeId);
                 return true;
             case NodeTag.T_Var:
                 Var* column = (Var*)value;
-                Put(column->varno);
-                Put(column->varattno);
-                Put(column->vartype);
-                Put(column->vartypmod);
-                Put(column->varcollid);
+                shape.Put(kind, column->varno);
+                shape.Put(column->varattno, column->vartype);
+                shape.Put(column->vartypmod, column->varcollid);
                 return column->varlevelsup == 0;
             case NodeTag.T_SQLValueFunction:
-                Put((long)((SQLValueFunction*)value)->op);
-                Put(((SQLValueFunction*)value)->type);
-                Put(((SQLValueFunction*)value)->typmod);
+                shape.Put(kind, (long)((SQLValueFunction*)value)->op);
+                shape.Put(((SQLValueFunction*)value)->type, ((SQLValueFunction*)value)->typmod);
                 return true;
             case NodeTag.T_RelabelType:
-                Put(((RelabelType*)value)->resulttype);
-                Put(((RelabelType*)value)->resulttypmod);
-                return ShapeOfValue((Node*)((RelabelType*)value)->arg, depth + 1);
+                shape.Put(kind);
+                shape.Put(((RelabelType*)value)->resulttype, ((RelabelType*)value)->resulttypmod);
+                return ShapeOfValue((Node*)((RelabelType*)value)->arg, depth + 1, ref shape);
             case NodeTag.T_CoerceToDomain:
-                Put(((CoerceToDomain*)value)->resulttype);
-                Put(((CoerceToDomain*)value)->resulttypmod);
-                return InertDomain(((CoerceToDomain*)value)->resulttype) && ShapeOfValue((Node*)((CoerceToDomain*)value)->arg, depth + 1);
+                shape.Put(kind);
+                shape.Put(((CoerceToDomain*)value)->resulttype, ((CoerceToDomain*)value)->resulttypmod);
+                return InertDomain(((CoerceToDomain*)value)->resulttype) && ShapeOfValue((Node*)((CoerceToDomain*)value)->arg, depth + 1, ref shape);
             case NodeTag.T_NullTest:
-                Put((long)((NullTest*)value)->nulltesttype);
-                Put(((NullTest*)value)->argisrow ? 1 : 0);
-                return ShapeOfValue((Node*)((NullTest*)value)->arg, depth + 1);
+                shape.Put(kind, (long)((NullTest*)value)->nulltesttype);
+                shape.Put(((NullTest*)value)->argisrow ? 1 : 0);
+                return ShapeOfValue((Node*)((NullTest*)value)->arg, depth + 1, ref shape);
             case NodeTag.T_FuncExpr:
                 FuncExpr* call = (FuncExpr*)value;
                 if (call->funcid != NextvalOid && !PlainFunction(call->funcid))
@@ -7080,36 +7350,34 @@ internal static partial class SequenceRangeGuard
                     return false;
                 }
 
-                Put(call->funcid);
-                Put(call->funcresulttype);
-                Put(call->funcretset ? 1 : 0);
-                Put(call->funcvariadic ? 1 : 0);
-                Put(call->inputcollid);
                 args = call->args;
+                shape.Put(kind, args is null ? 0 : args->length);
+                shape.Put(call->funcid, call->funcresulttype);
+                shape.Put(call->inputcollid, (call->funcretset ? 1 : 0) | (call->funcvariadic ? 2 : 0));
                 break;
             case NodeTag.T_OpExpr when PlainFunction(((OpExpr*)value)->opfuncid):
-                Put(((OpExpr*)value)->opno);
-                Put(((OpExpr*)value)->opfuncid);
-                Put(((OpExpr*)value)->opresulttype);
-                Put(((OpExpr*)value)->inputcollid);
                 args = ((OpExpr*)value)->args;
+                shape.Put(kind, args is null ? 0 : args->length);
+                shape.Put(((OpExpr*)value)->opno, ((OpExpr*)value)->opfuncid);
+                shape.Put(((OpExpr*)value)->opresulttype, ((OpExpr*)value)->inputcollid);
                 break;
             case NodeTag.T_BoolExpr:
-                Put((long)((BoolExpr*)value)->boolop);
                 args = ((BoolExpr*)value)->args;
+                shape.Put(kind, args is null ? 0 : args->length);
+                shape.Put((long)((BoolExpr*)value)->boolop);
                 break;
             case NodeTag.T_CoalesceExpr:
-                Put(((CoalesceExpr*)value)->coalescetype);
                 args = ((CoalesceExpr*)value)->args;
+                shape.Put(kind, args is null ? 0 : args->length);
+                shape.Put(((CoalesceExpr*)value)->coalescetype);
                 break;
             default:
                 return false;
         }
 
-        Put(args is null ? 0 : args->length);
         for (int i = 0; args is not null && i < args->length; i++)
         {
-            if (!ShapeOfValue((Node*)args->elements[i].ptr_value, depth + 1))
+            if (!ShapeOfValue((Node*)args->elements[i].ptr_value, depth + 1, ref shape))
             {
                 return false;
             }
@@ -7128,6 +7396,25 @@ internal static partial class SequenceRangeGuard
         }
 
         return (long)hash;
+    }
+
+    // Whether a step of an expression reads a column of a row, as PostgreSQL's check of the row's type as the
+    // expression first runs looks at.
+    private static unsafe bool ReadsColumns(ExprState* state)
+    {
+        for (int i = 0; i < state->steps_len; i++)
+        {
+            if (StepKind(state, &state->steps[i]) is ExprEvalOp.EEOP_INNER_VAR or ExprEvalOp.EEOP_OUTER_VAR or ExprEvalOp.EEOP_SCAN_VAR
+#if !(ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17)
+                or ExprEvalOp.EEOP_OLD_VAR or ExprEvalOp.EEOP_NEW_VAR
+#endif
+                )
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // Whether a step of an expression jumps to another.
@@ -7166,7 +7453,7 @@ internal static partial class SequenceRangeGuard
         // A statement that went by what the guard kept of it and failed in a subtransaction, which ends without the
         // guard's callbacks, left its place among those running, and its brackets: a statement that starts there now
         // is another.
-        if (s_settledRunning.Count != 0 && s_settledRunning.Remove((nint)queryDesc))
+        if (StopsRunningSettled((nint)queryDesc))
         {
             ReturnBrackets((nint)queryDesc);
         }
@@ -7180,15 +7467,21 @@ internal static partial class SequenceRangeGuard
 
         bool within = Within();
         bool byShape = false;
-        (nint Start, int Length, long Hash) text = ReadText((nint)queryDesc->sourceText, planned->stmt_location, planned->stmt_len);
+        (nint Start, int Length, long Hash) text = default;
+        bool textRead = false;
         if (s_settled.TryGetValue((nint)planned, out WorfSettledInsert? kept) && kept.Tree == (nint)planned->planTree &&
-            kept.Text == ((nint)queryDesc->sourceText, planned->stmt_location, planned->stmt_len) && (text.Length < 0 || kept.Hash != text.Hash))
+            kept.Text == ((nint)queryDesc->sourceText, planned->stmt_location, planned->stmt_len))
         {
-            // Another statement's plan and text took the places of one the guard kept, as PostgreSQL gives the memory of
-            // one unnamed statement to the next: it is looked for by its text and shape, as any statement on its own is,
-            // where the kept one's places stood for it, and the statement went by none of it.
-            _ = s_settled.Remove((nint)planned);
-            kept = null;
+            text = ReadText((nint)queryDesc->sourceText, planned->stmt_location, planned->stmt_len);
+            textRead = true;
+            if (text.Length < 0 || kept.Hash != text.Hash)
+            {
+                // Another statement's plan and text took the places of one the guard kept, as PostgreSQL gives the
+                // memory of one unnamed statement to the next: it is looked for by its text and shape, as any statement
+                // on its own is, where the kept one's places stood for it, and the statement went by none of it.
+                _ = s_settled.Remove((nint)planned);
+                kept = null;
+            }
         }
 
         if (kept is null || kept.Tree != (nint)planned->planTree || kept.Text != ((nint)queryDesc->sourceText, planned->stmt_location, planned->stmt_len))
@@ -7199,10 +7492,19 @@ internal static partial class SequenceRangeGuard
             }
 
             // A statement on its own is found by its text, or by its plan's shape, as one whose values the client
-            // writes in each time is. A plan of a kept one's shape has its nodes too, as the shape's walk checks the
-            // node that works its rows out has none under it, so its nodes aren't walked again.
-            kept = KeptByText(text);
+            // writes in each time is, each looked for first as the last statement found was: a statement of a new text
+            // each time read and hashed its text for nothing first, 280 instructions. A plan of a kept one's shape has
+            // its nodes too, as the shape's walk checks the node that works its rows out has none under it, so its
+            // nodes aren't walked again.
+            kept = s_foundByShape ? KeptByShape(queryDesc) : null;
+            byShape = kept is not null;
             if (kept is null)
+            {
+                text = textRead ? text : ReadText((nint)queryDesc->sourceText, planned->stmt_location, planned->stmt_len);
+                kept = KeptByText(text);
+            }
+
+            if (kept is null && !s_foundByShape)
             {
                 kept = KeptByShape(queryDesc);
                 byShape = kept is not null;
@@ -7212,6 +7514,8 @@ internal static partial class SequenceRangeGuard
             {
                 return false;
             }
+
+            s_foundByShape = byShape;
         }
 
         if (kept.Stamp != (s_tablesStamp, s_version, s_localVersion) || s_version < 0 || (s_fastSlot is null && kept.Draws.Length > 0) ||
@@ -7223,8 +7527,17 @@ internal static partial class SequenceRangeGuard
             return false;
         }
 
+        // The sequences' blocks, their moves and their grantors change only as Reload reads a new version of the blocks,
+        // so a statement on its own that found its sequences ready at the version read finds them so again, without its
+        // five lookups a draw.
+        if (!within && kept.ReadyAt == (s_version, s_localVersion))
+        {
+            s_settledStarting = ((nint)queryDesc, kept);
+            return true;
+        }
+
         nint run = RunAround();
-        foreach ((_, uint seqoid, _) in kept.Draws)
+        foreach ((_, uint seqoid, _, _) in kept.Draws)
         {
             if (!s_sequences.ContainsKey(seqoid) || s_moved.Contains(seqoid) || (s_grantors.ContainsKey(seqoid) && !s_confirmedSequences.Contains(seqoid)))
             {
@@ -7258,6 +7571,11 @@ internal static partial class SequenceRangeGuard
             }
         }
 
+        if (!within)
+        {
+            kept.ReadyAt = (s_version, s_localVersion);
+        }
+
         s_settledStarting = ((nint)queryDesc, kept);
         return true;
     }
@@ -7289,7 +7607,7 @@ internal static partial class SequenceRangeGuard
         // A statement kept with nothing to bracket, whose calls draw from sequences worf doesn't manage, stands as it is.
         bool stands = kept.Draws.Length == 0 || (works is not null && ReadStepCodes() && (works->flags & InterpreterInitialized) != 0 &&
             (nint)works->evalfunc_private == s_interpreter && works->steps_len + (2 * kept.Draws.Length) <= works->steps_alloc);
-        foreach ((int step, uint seqoid, bool identity) in kept.Draws)
+        foreach ((int step, uint seqoid, bool identity, _) in kept.Draws)
         {
             stands = stands && step < works->steps_len && (identity
                 ? StepKind(works, &works->steps[step]) == ExprEvalOp.EEOP_NEXTVALUEEXPR && works->steps[step].d.nextvalueexpr.seqid == seqoid
@@ -7322,7 +7640,7 @@ internal static partial class SequenceRangeGuard
                 s_brackets[queryDesc] = made;
             }
 
-            foreach ((int step, uint seqoid, bool identity) in kept.Draws)
+            foreach ((int step, uint seqoid, bool identity, bool constant) in kept.Draws)
             {
                 ExprEvalStep own = works->steps[step];
                 ExprEvalStep guarded = own;
@@ -7335,10 +7653,18 @@ internal static partial class SequenceRangeGuard
                     guarded.d.func.fn_addr = new PGFunction((void*)s_guardedNextval);
                 }
 
-                nint bracket = PutBracket(works, step, seqoid, own, guarded, kept.Jumps);
+                nint bracket = PutBracket(works, step, seqoid, own, guarded, kept.Jumps, constant);
                 made.Add(bracket);
                 ((WorfDrawBracket*)bracket)->Form = OwnForm;
                 works->steps[step + 1] = own;
+            }
+
+            // An expression that reads no column has nothing for PostgreSQL's check of the rows' types as it first
+            // runs, which looks the kind of each step up, the bracket's too: it runs as the check would have it then.
+            if (works is not null && !kept.ReadsColumns && s_checksFirst != 0 && (nint)works->evalfunc.DangerousGetAddress() == s_checksFirst &&
+                (nint)works->evalfunc_private == s_interpreter)
+            {
+                works->evalfunc = new ExprStateEvalFunc(works->evalfunc_private);
             }
         }
         else
@@ -7346,7 +7672,15 @@ internal static partial class SequenceRangeGuard
             GuardWhole(query);
         }
 
-        s_settledRunning.Add(queryDesc);
+        if (stands && queryDesc == s_soleKey && s_soleRunning == 0)
+        {
+            s_soleRunning = queryDesc;
+        }
+        else
+        {
+            s_settledRunning.Add(queryDesc);
+        }
+
         SettleGuards(query, kept.Verifies == 0, kept.Verifies);
         bool forgets = ForgetsAtEnd(query);
         if (!registered && !forgets)
@@ -7425,7 +7759,23 @@ internal static partial class SequenceRangeGuard
     /// </summary>
     /// <param name="queryDesc">The statement.</param>
     /// <returns>Whether it does.</returns>
-    internal static bool RunsSettled(nint queryDesc) => s_settledRunning.Count != 0 && s_settledRunning.Contains(queryDesc);
+    internal static bool RunsSettled(nint queryDesc) => (queryDesc != 0 && queryDesc == s_soleRunning) || (s_settledRunning.Count != 0 && s_settledRunning.Contains(queryDesc));
+
+    // The statement running alone that goes by what the guard kept of it, with its brackets the sole ones, kept apart
+    // from s_settledRunning, so that it starts and ends with no change to a list, or zero.
+    private static nint s_soleRunning;
+
+    // Notes that a statement that went by what the guard kept of it runs no more, and gives whether it ran.
+    private static bool StopsRunningSettled(nint queryDesc)
+    {
+        if (queryDesc != 0 && queryDesc == s_soleRunning)
+        {
+            s_soleRunning = 0;
+            return true;
+        }
+
+        return s_settledRunning.Count != 0 && s_settledRunning.Remove(queryDesc);
+    }
 
     // Has the guard's triggers on the tables a statement whose rows take their defaults writes skip its rows, or,
     // where the tables' own triggers may change a row, set each row's value against the value it drew.
@@ -7580,10 +7930,28 @@ internal static partial class SequenceRangeGuard
 
         ReadResetRegistrar();
         MemoryContextData* memory = queryDesc->estate->es_query_cxt;
-        MemoryContextCallback* told = s_resetRegistrar is null ? null : (MemoryContextCallback*)AllocZeroed(memory, (nuint)sizeof(MemoryContextCallback));
-        if (told is null)
+        MemoryContextCallback* told;
+        if (s_resetRegistrar is null)
         {
             return false;
+        }
+
+        // The statement running alone takes the one callback the backend keeps for it, while no statement's memory
+        // holds it, so that its end allocates nothing.
+        if ((nint)queryDesc == s_soleRunning && s_soleEndFor == 0)
+        {
+            s_soleEnd = s_soleEnd is not null ? s_soleEnd : (MemoryContextCallback*)NativeMemory.AllocZeroed((nuint)sizeof(MemoryContextCallback));
+            told = s_soleEnd;
+            *told = default;
+            s_soleEndFor = (nint)queryDesc;
+        }
+        else
+        {
+            told = (MemoryContextCallback*)AllocZeroed(memory, (nuint)sizeof(MemoryContextCallback));
+            if (told is null)
+            {
+                return false;
+            }
         }
 
         told->func = new MemoryContextCallbackFunction((delegate* unmanaged[Cdecl]<void*, void>)&SettledEnded);
@@ -7591,6 +7959,11 @@ internal static partial class SequenceRangeGuard
         s_resetRegistrar(memory, told);
         return true;
     }
+
+    // The callback the backend keeps for a statement running alone, as ForgetsAtEnd registers it, and the statement
+    // whose memory holds it until it goes, or zero.
+    private static unsafe MemoryContextCallback* s_soleEnd;
+    private static nint s_soleEndFor;
 
     // PostgreSQL's function that registers a memory context's reset callback, which can't fail, called as it is, or
     // null where the server doesn't export it.
@@ -7616,8 +7989,13 @@ internal static partial class SequenceRangeGuard
         nint queryDesc = (nint)arg;
         try
         {
+            if (queryDesc == s_soleEndFor)
+            {
+                s_soleEndFor = 0;
+            }
+
             _ = Unfollow(queryDesc);
-            if (s_settledRunning.Count != 0 && s_settledRunning.Remove(queryDesc))
+            if (StopsRunningSettled(queryDesc))
             {
                 ReturnBrackets(queryDesc);
             }
@@ -9985,7 +10363,25 @@ internal static partial class SequenceRangeGuard
 
     // Whether a statement that starts does so within another statement's run, or within a utility statement, as a
     // function's or a DO block's statements do.
-    private static bool Within() => s_commandDepth > 0 || s_scopes.Exists(scope => scope.Kind == RunScope);
+    private static bool Within()
+    {
+        if (s_commandDepth > 0)
+        {
+            return true;
+        }
+
+        // A loop rather than a search with a delegate, which cost each statement that went by what the guard kept 120
+        // instructions.
+        for (int i = 0; i < s_scopes.Count; i++)
+        {
+            if (s_scopes[i].Kind == RunScope)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     // Notes the sequences a statement that starts draws from without their gates: a statement that starts on its
     // own begins a command, and one within a command that draws from a sequence an earlier one of it drew from
@@ -10840,6 +11236,11 @@ internal static partial class SequenceRangeGuard
     private static void TableInvalidated(ulong arg, uint relid)
     {
         _ = arg;
+        if (s_hiddenRelid != 0 && (relid == 0 || relid == s_hiddenRelid))
+        {
+            s_hiddenGone = true;
+        }
+
         if (relid == 0)
         {
             s_steps.Clear();
@@ -11376,7 +11777,7 @@ internal static partial class SequenceRangeGuard
         // A statement the guard leaves alone starts calls only of sequences worf doesn't manage as it starts. One that
         // starts while no statement does, as the planner's folding of a domain's CHECK or of a function's call, is looked
         // at.
-        if (s_unfollowedStarting > 0 && s_starting.Count == 0)
+        if ((s_unfollowedStarting > 0 && s_starting.Count == 0) || ManagesNoneAsRead())
         {
             return;
         }
@@ -14008,6 +14409,7 @@ internal static partial class SequenceRangeGuard
         // guard knows only by where it stood, may be any of those that went by what the guard kept.
         LeaveFastDraw();
         s_settledRunning.Clear();
+        s_soleRunning = 0;
         s_settledStarting = default;
         _ = s_gating.RemoveAll(entry => entry.Subxact == aborted);
         int dead = s_scopes.FindIndex(scope => scope.Subxact != 0 && scope.Subxact >= aborted);
@@ -14057,6 +14459,7 @@ internal static partial class SequenceRangeGuard
         s_soleBrackets.Clear();
         s_soleKey = 0;
         s_settledRunning.Clear();
+        s_soleRunning = 0;
         s_settledStarting = default;
         s_freeSites.Clear();
         if (s_sites.Count > 0)
@@ -14675,22 +15078,22 @@ internal static partial class SequenceRangeGuard
             }
         }
 
+        // Then it waits for every transaction of its database that was running as it raised the count, which may have
+        // written a guarded table without the lock, as CREATE INDEX CONCURRENTLY waits for older transactions, and only
+        // then takes the lock alone: such a transaction takes the lock as it's prepared, which it couldn't while the drop
+        // held the lock waiting for it (3702), and the drop then waits for the prepared transaction on the lock.
+        if (triggers)
+        {
+            int count;
+            VirtualTransactionId* running = NativeMethods.GetCurrentVirtualXIDs(0, false, false, ProcIsAutovacuum | ProcInVacuum, &count);
+            for (int i = 0; i < count; i++)
+            {
+                _ = NativeMethods.VirtualXactLock(running[i], true);
+            }
+        }
+
         LOCKTAG tag = WorfDropTag();
         _ = NativeMethods.LockAcquire(&tag, ExclusiveLock, false, false);
-
-        // Then it waits for every transaction of its database that was running as it raised the count, which may have
-        // written a guarded table without the lock, as CREATE INDEX CONCURRENTLY waits for older transactions.
-        if (!triggers)
-        {
-            return;
-        }
-
-        int count;
-        VirtualTransactionId* running = NativeMethods.GetCurrentVirtualXIDs(0, false, false, ProcIsAutovacuum | ProcInVacuum, &count);
-        for (int i = 0; i < count; i++)
-        {
-            _ = NativeMethods.VirtualXactLock(running[i], true);
-        }
     }
 
     // Whether this backend raised the count of drops under way for its transaction.

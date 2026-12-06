@@ -1140,7 +1140,8 @@ internal static partial class Worf
             return [];
         }
 
-        // The lock stays until the transaction ends, as a query's would.
+        // The lock stays until the transaction ends, as a query's would, unless the read lets its locks go, as
+        // ReleasesReads says.
         RelationData* relation = NativeMethods.table_open(relid, (int)PgLockMode.AccessShare);
         NoteRead(relation, 0);
         try
@@ -1168,9 +1169,16 @@ internal static partial class Worf
         }
         finally
         {
-            NativeMethods.table_close(relation, (int)PgLockMode.None);
+            NativeMethods.table_close(relation, ReleasesReads ? (int)PgLockMode.AccessShare : (int)PgLockMode.None);
         }
     }
+
+    /// <summary>
+    /// Gets or sets whether catalog scans let their locks go as they close, for a read whose rows the backend keeps only
+    /// while no change to them is told, as the guard's look at a database's managed sequences as a statement starts:
+    /// a lock that stayed until the transaction ended held worf's drop and its DDL up behind any open transaction.
+    /// </summary>
+    internal static bool ReleasesReads { get; set; }
 
     /// <summary>
     /// Reads some columns of every row of one of worf's tables as <see cref="ScanCatalog"/> does, under the
@@ -1223,6 +1231,12 @@ internal static partial class Worf
     // server built with assertions checks, as it checks all of a session's memory, so a session that reads none of
     // them for a while lets the entries go.
     private static readonly HashSet<uint> s_readRelations = [];
+
+    /// <summary>
+    /// Gets whether the backend keeps PostgreSQL's cache entries of relations worf read, which it lets go once
+    /// transactions have gone by that didn't read them.
+    /// </summary>
+    internal static bool HoldsReadRelations => s_readRelations.Count != 0;
     private static long s_readAt;
 
     // Notes a relation the reads above open, and the index a read of it goes by, as one whose cache entry the backend

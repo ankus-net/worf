@@ -1265,7 +1265,17 @@ internal static unsafe partial class Executor
         }
 
         // A statement the guard leaves alone, which starts while it follows no other, passes the run, finish and end
-        // hooks by, which leave their chains for it where worf's leads each.
+        // hooks by, which leave their chains for it where worf's leads each. In a database where worf manages no
+        // sequence no statement can draw a managed value, so a statement there is left alone after one look at the
+        // sequences the backend read, without a walk of its plan, which cost a read of a row by its key 470
+        // instructions, and its writes are checked against the fences as any other's.
+        if (!SequenceRangeGuard.FollowsAny && SequenceRangeGuard.ManagesNone(queryDesc, eflags))
+        {
+            SequenceRangeGuard.LeaveAlone();
+            StartUnfollowed(queryDesc, eflags);
+            return;
+        }
+
         if (!SequenceRangeGuard.FollowsAny && SequenceRangeGuard.Unfollowed(queryDesc, eflags))
         {
             StartUnfollowed(queryDesc, eflags);
@@ -1380,6 +1390,7 @@ internal static unsafe partial class Executor
         }
 
         bool started = false;
+        bool hidden = settled && SequenceRangeGuard.HideGuards(queryDesc);
         try
         {
             if (settled && SequenceRangeGuard.CallsNoUserFunction(queryDesc))
@@ -1399,6 +1410,11 @@ internal static unsafe partial class Executor
         }
         finally
         {
+            if (hidden)
+            {
+                SequenceRangeGuard.ShowGuards();
+            }
+
             if (settled)
             {
                 // It forgets itself as its executor state goes, and needs the end hook no more than the run and finish,

@@ -9884,6 +9884,45 @@ public sealed partial class SequenceRangeTests
     }
 
     /// <summary>
+    /// A transaction that wrote a guarded table while no drop of worf was under way prepares while worf's drop waits for
+    /// it, and the drop finishes once the prepared transaction commits (3702). Such a transaction holds the drop off
+    /// without the drop's lock, which it takes as it's prepared; the drop took that lock alone before it waited for the
+    /// transactions running in its database, so the transaction's PREPARE waited for the drop as the drop waited for
+    /// the transaction, and PostgreSQL's deadlock detector failed the PREPARE after a second. The drop now waits for the
+    /// running transactions first, and then for the prepared one on its lock.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [TestMethod]
+    public async Task WritesPrepareBesideWorfsDrop()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using TestNode nodeA = await StartNodeAsync("node_a", token, "max_prepared_transactions = 2");
+        _ = await nodeA.SafePsqlAsync(Database, """
+            CREATE TABLE t (id bigserial PRIMARY KEY, v text);
+            SELECT worf.enable_sequence_range('t_id_seq', participants := '{}', range_size := 100);
+            """, token);
+        Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT bool_and(state = 'active') FROM worf.sequence_ranges", token),
+            "node_a drawing from a block of t_id_seq");
+        await using NpgsqlConnection inserting = await nodeA.OpenAsync(Database, token);
+        await ExecuteAsync(inserting, "BEGIN; INSERT INTO t (v) VALUES ('held')", token);
+        await using NpgsqlConnection dropping = await nodeA.OpenAsync(Database, token);
+        Task drop = ExecuteAsync(dropping, "SET statement_timeout = '30s'; DROP EXTENSION worf CASCADE", token);
+        Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, $"""
+            SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity WHERE pid = {dropping.ProcessID} AND wait_event_type = 'Lock')
+            """, token), "the drop, waiting for the transaction that inserted");
+
+        Stopwatch preparing = Stopwatch.StartNew();
+        await ExecuteAsync(inserting, "SET LOCAL statement_timeout = '10s'; PREPARE TRANSACTION 'held'", token);
+        Assert.IsLessThan(TimeSpan.FromSeconds(1), preparing.Elapsed, "the PREPARE beside the drop");
+        await Task.Delay(TimeSpan.FromMilliseconds(500), token);
+        Assert.IsFalse(drop.IsCompleted, $"the drop, waiting for the prepared transaction{(drop.IsFaulted ? $": {drop.Exception?.InnerException?.Message}" : "")}");
+        _ = await nodeA.SafePsqlAsync(Database, "COMMIT PREPARED 'held'", token);
+        await drop;
+        Assert.AreEqual("0", await nodeA.SafePsqlAsync(Database, "SELECT count(*) FROM pg_extension WHERE extname = 'worf'", token), "worf after the drop");
+        Assert.AreEqual("1", await nodeA.SafePsqlAsync(Database, "SELECT count(*) FROM t WHERE v = 'held'", token), "the prepared transaction's row");
+    }
+
+    /// <summary>
     /// worf's drop takes the tables it needs at once or not at all, so it never waits for one while holding another, and
     /// a transaction that read worf's tables, reserved a block or wrote another guarded table before it inserts into t
     /// goes on and commits, the drop following it rather than deadlocking with it; DROP SCHEMA worf CASCADE does too,

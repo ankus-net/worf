@@ -54,9 +54,10 @@ internal sealed class WorfSettledInsert
     /// <summary>
     /// Gets the draws the plan makes for each row, by the step each stands at in the expression that works the row
     /// out, as PostgreSQL builds it, the last first, with the sequence each draws from and whether it is an identity
-    /// column's, which is no call of nextval.
+    /// column's, which is no call of nextval, and whether no step writes the sequence the call names, as for a
+    /// constant, so that the draw's form that checks no privilege serves without a look at the expression's steps.
     /// </summary>
-    internal required (int Step, uint Seqoid, bool Identity)[] Draws { get; init; }
+    internal required (int Step, uint Seqoid, bool Identity, bool Constant)[] Draws { get; init; }
 
     /// <summary>
     /// Gets a value indicating whether a step of that expression jumps to another, whose place a bracket put in before
@@ -65,8 +66,21 @@ internal sealed class WorfSettledInsert
     internal required bool Jumps { get; init; }
 
     /// <summary>
+    /// Gets a value indicating whether a step of that expression reads a column of a row, which PostgreSQL checks the
+    /// row's type for as the expression first runs: one that reads none needs no check.
+    /// </summary>
+    internal required bool ReadsColumns { get; init; }
+
+    /// <summary>
     /// Gets the column whose value the guard's trigger sets against the value drawn, where the table's own triggers
     /// may change a row, or zero where the rows skip the trigger.
     /// </summary>
     internal required short Verifies { get; init; }
+
+    /// <summary>
+    /// Gets or sets the version of the blocks, and of this backend's own changes to them, at which every sequence the
+    /// statement draws from was last found ready for a statement on its own: managed, unmoved and its grantor heard
+    /// from.
+    /// </summary>
+    internal (long Version, long Local) ReadyAt { get; set; } = (-1, -1);
 }
