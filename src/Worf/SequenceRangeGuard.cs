@@ -10796,13 +10796,18 @@ internal static partial class SequenceRangeGuard
     /// </summary>
     internal static void WatchCatalogs() => WatchTables();
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void WatchTables()
     {
-        if (s_watchingTables)
+        if (!s_watchingTables)
         {
-            return;
+            StartWatchingTables();
         }
+    }
 
+    // Registers the callbacks WatchTables says, once for the backend.
+    private static void StartWatchingTables()
+    {
         unsafe
         {
             NativeMethods.CacheRegisterRelcacheCallback(TableCallback, 0);

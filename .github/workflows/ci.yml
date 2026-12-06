@@ -264,7 +264,8 @@ jobs:
           $packaged = (Get-Content "$HOME/.ankus/config.json" | ConvertFrom-Json).pg18
           $version = (& $packaged --version).Split(' ')[1]
           Invoke-WebRequest "https://ftp.postgresql.org/pub/source/v$version/postgresql-$version.tar.bz2" -OutFile "$env:RUNNER_TEMP\postgresql.tar.bz2"
-          tar -xjf "$env:RUNNER_TEMP\postgresql.tar.bz2" -C "$env:RUNNER_TEMP"
+          # Git's tar, first on the PATH, takes D:\ for a remote host.
+          & "$env:SystemRoot\System32\tar.exe" -xjf "$env:RUNNER_TEMP\postgresql.tar.bz2" -C "$env:RUNNER_TEMP"
           python -m pip install --quiet meson ninja
           choco install winflexbison3 --no-progress -y
           $studio = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
