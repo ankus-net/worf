@@ -1811,8 +1811,9 @@ internal static partial class SequenceRangeGuard
     /// no managed value and the guard may leave it alone without reading its plan: a SELECT, INSERT, UPDATE or DELETE
     /// without a data-modifying WITH, as <see cref="Unfollowed"/> leaves alone, outside worf's own SQL and an
     /// extension's script, on a primary, outside a parallel worker. A backend that hasn't read the blocks, or whose read
-    /// a change made stale, reads them again with scans that let their locks go as they close. A statement that writes
-    /// holds off worf's drop for its transaction, as a followed one that writes a guarded table does.
+    /// a change made stale, reads them again where their tables can be read at once, with scans that let their locks go
+    /// as they close. A statement that writes holds off worf's drop for its transaction, as a followed one that writes a
+    /// guarded table does.
     /// </summary>
     /// <param name="queryDesc">The statement.</param>
     /// <param name="eflags">The executor's flags.</param>
@@ -1835,17 +1836,10 @@ internal static partial class SequenceRangeGuard
                 return false;
             }
 
-            bool releases = Worf.ReleasesReads;
-            Worf.ReleasesReads = true;
-            try
+            if (!ReloadWithoutWaiting())
             {
-                Reload();
+                return false;
             }
-            finally
-            {
-                Worf.ReleasesReads = releases;
-            }
-
         }
 
         if (s_sequences.Count != 0)
@@ -1859,6 +1853,55 @@ internal static partial class SequenceRangeGuard
         }
 
         return true;
+    }
+
+    // Reads the blocks again for ManagesNone, unless one of the tables they're in is locked against reads, as worf's
+    // drop and its DDL lock them, when it gives false and the statement goes as any other: a statement that draws
+    // nothing never waited for those tables. The scans let their locks go as they close, so that worf's drop and DDL
+    // don't wait for the transaction either. A table dropped meanwhile is read as none, as the lock taken hears of it.
+    private static bool ReloadWithoutWaiting()
+    {
+        Span<uint> tables = [Worf.CatalogOid("local_node"), Worf.CatalogOid("sequence_range"), Worf.CatalogOid("sequence_range_block")];
+        int locked = 0;
+        try
+        {
+            unsafe
+            {
+                for (; locked < tables.Length; locked++)
+                {
+                    if (tables[locked] != 0 && !NativeMethods.ConditionalLockRelationOid(tables[locked], (int)PgLockMode.AccessShare))
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            bool releases = Worf.ReleasesReads;
+            Worf.ReleasesReads = true;
+            try
+            {
+                Reload();
+            }
+            finally
+            {
+                Worf.ReleasesReads = releases;
+            }
+
+            return true;
+        }
+        finally
+        {
+            unsafe
+            {
+                for (int i = 0; i < locked; i++)
+                {
+                    if (tables[i] != 0)
+                    {
+                        NativeMethods.UnlockRelationOid(tables[i], (int)PgLockMode.AccessShare);
+                    }
+                }
+            }
+        }
     }
 
     /// <summary>

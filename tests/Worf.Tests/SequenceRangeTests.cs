@@ -4737,6 +4737,39 @@ public sealed partial class SequenceRangeTests
     }
 
     /// <summary>
+    /// In a database where worf manages no sequence, a session's first statements look at the blocks worf's tables
+    /// hold, to leave every statement alone, without waiting for those tables: while a transaction holds worf's tables
+    /// of blocks locked, as worf's drop and its DDL do, a new session's read, insert and update run at once, and once
+    /// another session's DROP EXTENSION worf commits, a new session's statements run, with worf's tables gone.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [TestMethod]
+    public async Task StatementsWhereWorfManagesNoSequenceWaitForNoLock()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using TestNode nodeA = await StartNodeAsync("node_a", token);
+        _ = await nodeA.SafePsqlAsync(Database, "CREATE TABLE pt (id int PRIMARY KEY, v int); INSERT INTO pt SELECT g, g FROM generate_series(1, 10) g", token);
+        const string Statements = "SET statement_timeout = '5s'; SELECT v FROM pt WHERE id = 1; INSERT INTO pt VALUES ({0}, 0); UPDATE pt SET v = v + 1 WHERE id = 2";
+        await using (NpgsqlConnection locking = await nodeA.OpenAsync(Database, token))
+        {
+            await ExecuteAsync(locking, "BEGIN; LOCK TABLE worf.local_node, worf.sequence_range, worf.sequence_range_block IN ACCESS EXCLUSIVE MODE", token);
+            await using NpgsqlConnection session = await nodeA.OpenAsync(Database, token);
+            Stopwatch ran = Stopwatch.StartNew();
+            await ExecuteAsync(session, string.Format(CultureInfo.InvariantCulture, Statements, 11), token);
+            Assert.IsLessThan(TimeSpan.FromSeconds(2), ran.Elapsed, "a new session's statements while worf's tables are locked");
+            await ExecuteAsync(locking, "ROLLBACK", token);
+        }
+
+        _ = await nodeA.SafePsqlAsync(Database, "DROP EXTENSION worf CASCADE", token);
+        await using (NpgsqlConnection session = await nodeA.OpenAsync(Database, token))
+        {
+            await ExecuteAsync(session, string.Format(CultureInfo.InvariantCulture, Statements, 12), token);
+        }
+
+        Assert.AreEqual("12", await nodeA.SafePsqlAsync(Database, "SELECT count(*) FROM pt", token), "pt's rows");
+    }
+
+    /// <summary>
     /// An INSERT of a few rows that draw, sent again with the same text, is kept, as a one-row one is, so that the guard
     /// doesn't check it as it starts each time, which cost INSERTs of two rows 1.1 times as long as over a plain sequence
     /// (3303): of 60 runs of each, node_a logs keeping an INSERT of two rows that draw, one of two rows whose default
