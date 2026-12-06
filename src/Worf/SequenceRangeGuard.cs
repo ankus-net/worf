@@ -1810,10 +1810,10 @@ internal static partial class SequenceRangeGuard
     /// database, as the blocks it read say while no change to them has been told since, so that the statement can draw
     /// no managed value and the guard may leave it alone without reading its plan: a SELECT, INSERT, UPDATE or DELETE
     /// without a data-modifying WITH, as <see cref="Unfollowed"/> leaves alone, outside worf's own SQL and an
-    /// extension's script, on a primary, outside a parallel worker. A backend that hasn't read the blocks, or whose read
-    /// a change made stale, reads them again where their tables can be read at once, with scans that let their locks go
-    /// as they close. A statement that writes holds off worf's drop for its transaction, as a followed one that writes a
-    /// guarded table does.
+    /// extension's script, on a primary, outside a parallel worker and logical decoding. A backend that hasn't read the
+    /// blocks, or whose read a change made stale, reads them again where their tables can be read at once, with scans
+    /// that let their locks go as they close. A statement that writes holds off worf's drop for its transaction, as a
+    /// followed one that writes a guarded table does.
     /// </summary>
     /// <param name="queryDesc">The statement.</param>
     /// <param name="eflags">The executor's flags.</param>
@@ -1828,10 +1828,20 @@ internal static partial class SequenceRangeGuard
             return false;
         }
 
+        // A database whose blocks named a managed sequence when this backend last read them goes as before, without a
+        // read again: whatever reads the blocks next finds a change.
+        if (s_version >= 0 && s_sequences.Count != 0)
+        {
+            return false;
+        }
+
         if (!ReadAsLastRead())
         {
             ReadGlobals();
-            if ((s_creatingExtension is not null ? *s_creatingExtension : NativeGlobals.creating_extension) || SequenceRanges.Recovering() || ParallelWorker())
+            // Nor does one read them under a historic snapshot, as logical decoding's row filters run their calls under,
+            // where a fresh snapshot can't be taken.
+            if ((s_creatingExtension is not null ? *s_creatingExtension : NativeGlobals.creating_extension) || SequenceRanges.Recovering() || ParallelWorker() ||
+                NativeMethods.HistoricSnapshotActive())
             {
                 return false;
             }
@@ -5631,13 +5641,26 @@ internal static partial class SequenceRangeGuard
         }
 
         // A code is the kind itself where the server's interpreter jumps by a table, as one built with MSVC does, and
-        // otherwise the address of the interpreter's work for the kind, whose lowest bits tell kinds apart less than
-        // those above them. A kind whose place another's took is asked of PostgreSQL again.
+        // otherwise the address of the interpreter's work for the kind, which on arm64 lies a few bytes from another's:
+        // the address is hashed whole. A kind whose place another's took is kept aside, so that no two kinds a
+        // statement uses take each other's place each time, as two did on macOS, where each asked PostgreSQL again.
         long code = step->opcode;
-        int place = (ulong)code < StepKindPlaces ? (int)code : (int)(((ulong)code >> 4) ^ ((ulong)code >> 12)) & (StepKindPlaces - 1);
-        if (s_stepKindCodes[place] == code)
+        int place = (ulong)code < StepKindPlaces ? (int)code : (int)(((ulong)code * 0x9E3779B97F4A7C15UL) >> 56);
+        long held = s_stepKindCodes[place];
+        if (held == code)
         {
             return s_stepKinds[place];
+        }
+
+        if (held != -1)
+        {
+            if (!s_stepKindsAside.TryGetValue(code, out ExprEvalOp aside))
+            {
+                aside = NativeMethods.ExecEvalStepOp(state, step);
+                s_stepKindsAside[code] = aside;
+            }
+
+            return aside;
         }
 
         ExprEvalOp kind = NativeMethods.ExecEvalStepOp(state, step);
@@ -5645,6 +5668,9 @@ internal static partial class SequenceRangeGuard
         s_stepKinds[place] = kind;
         return kind;
     }
+
+    // The kinds whose place in the table another kind took first.
+    private static readonly Dictionary<long, ExprEvalOp> s_stepKindsAside = [];
 
     // Whether calls are looked for where worf may call nothing of PostgreSQL's, as within a memory context's reset: a
     // step that holds nextval's address where a call keeps its function is then taken for one, as no other step is
