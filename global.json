@@ -5,7 +5,7 @@
     "allowPrerelease": false
   },
   "msbuild-sdks": {
-    "Ankus.Sdk": "0.2.38",
+    "Ankus.Sdk": "0.2.39",
     "MSTest.Sdk": "4.5.2"
   },
   "test": {
