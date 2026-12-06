@@ -270,8 +270,9 @@ jobs:
           choco install winflexbison3 --no-progress -y
           $studio = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $prefix = "$env:RUNNER_TEMP\postgresql-symbols"
-          # Git's MSYS Perl, also on the PATH, rewrites the MSVC tools' /options as paths.
-          cmd /c "call `"$studio\VC\Auxiliary\Build\vcvars64.bat`" && set PATH=C:\Strawberry\perl\bin;%PATH% && cd /d $env:RUNNER_TEMP\postgresql-$version && meson setup build --buildtype=debugoptimized --prefix=$prefix && ninja -C build install"
+          # Git's MSYS Perl, also on the PATH, rewrites the MSVC tools' /options as paths, and meson takes Strawberry's gcc
+          # unless it's told Visual Studio's compiler.
+          cmd /c "call `"$studio\VC\Auxiliary\Build\vcvars64.bat`" && set PATH=C:\Strawberry\perl\bin;%PATH% && set "CC=cl" && set "CXX=cl" && cd /d $env:RUNNER_TEMP\postgresql-$version && meson setup build --buildtype=debugoptimized --prefix=$prefix && ninja -C build install"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           dotnet ankus init --pg18 "$prefix\bin\pg_config.exe"
           "POSTGRESQL_SYMBOLS=$prefix\bin" >> $env:GITHUB_ENV
