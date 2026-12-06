@@ -414,8 +414,18 @@ internal static unsafe partial class DdlLock
             return false;
         }
 
-        return FenceCount.Value == 0;
+        if (s_fenceCount is null)
+        {
+            s_fenceCount = FenceCount.DangerousGetPointer();
+        }
+
+        return Volatile.Read(ref *s_fenceCount) == 0;
     }
+
+    // Where shared memory counts the fences, which every write reads, for the backend's life, as Ankus gives it: a read
+    // through a lease of its own cost each write 87 instructions. The count changes only through FenceCount's
+    // operations.
+    private static int* s_fenceCount;
 
     /// <summary>
     /// Checks whether this database may hold fences, as only one with worf may.

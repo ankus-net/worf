@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Text;
 using System.Text.RegularExpressions;
 using Ankus.Postgres;
@@ -416,6 +417,12 @@ internal static partial class SequenceRangeGuard
     internal static PgShared<WorfDrawPools> DrawPools { get; } = new("worf_sequence_range_draw_pools");
 
     /// <summary>
+    /// Gets how many drops of worf are under way on the server, which a statement that writes a guarded table reads
+    /// before it holds the drop off, as <see cref="HoldOffWorfDrop()"/> says.
+    /// </summary>
+    internal static PgAtomic<int> WorfDropsUnderWay { get; } = new("worf_drops_under_way");
+
+    /// <summary>
     /// Sets up the shared memory.
     /// </summary>
     internal static void ShmemInit()
@@ -423,6 +430,7 @@ internal static partial class SequenceRangeGuard
         PgSharedMemory.Initialize(Drawers, MaxDrawers, static () => default, static _ => default);
         PgSharedMemory.Initialize(FastDraws);
         PgSharedMemory.Initialize(DrawPools);
+        PgSharedMemory.Initialize(WorfDropsUnderWay);
     }
 
     // The blocks this node holds under its current identity, by sequence, as of the versions of the shared and this
@@ -6574,12 +6582,10 @@ internal static partial class SequenceRangeGuard
     private static (nint Query, WorfSettledInsert? Insert) s_settledStarting;
     private static readonly List<nint> s_settledRunning = [];
 
-    // A hash of a statement's own text, as its place in the text it came in gives it, eight bytes at a time: a byte at
-    // a time cost a statement that went by what the guard kept of it 290 instructions.
-    private static unsafe long TextHash(nint source, int location, int length)
+    // A hash of a statement's own text, eight bytes at a time: a byte at a time cost a statement that went by what the
+    // guard kept of it 290 instructions.
+    private static long TextHash(ReadOnlySpan<byte> text)
     {
-        byte* start = (byte*)source + Math.Max(location, 0);
-        ReadOnlySpan<byte> text = length > 0 ? new ReadOnlySpan<byte>(start, length) : MemoryMarshal.CreateReadOnlySpanFromNullTerminated(start);
         ulong hash = 14695981039346656037 ^ (ulong)text.Length;
         ReadOnlySpan<ulong> words = MemoryMarshal.Cast<byte, ulong>(text);
         foreach (ulong word in words)
@@ -6593,6 +6599,51 @@ internal static partial class SequenceRangeGuard
         }
 
         return (long)(hash ^ (hash >> 29));
+    }
+
+    /// <summary>
+    /// Reads a statement's own text once as the guard looks for what it kept of it (3700): its length, from its place in
+    /// the text it came in, or, for a statement sent on its own, whose place gives none, a scan of at most MostKeptText
+    /// + 1 bytes for its end, and its hash. A text the scan found longer has no length or hash the guard knows, and is
+    /// kept and found by its plan's shape alone: a scan of a 30 kB text to its end cost each statement 18,815
+    /// instructions and 470 data-cache misses, which pushed PostgreSQL's own data out of the cache.
+    /// </summary>
+    /// <param name="source">The text the statement came in.</param>
+    /// <param name="location">The statement's place in it.</param>
+    /// <param name="length">The statement's length there, or 0 for all of it.</param>
+    /// <returns>Where the statement's text starts, its length or -1, and its hash or 0.</returns>
+    private static unsafe (nint Start, int Length, long Hash) ReadText(nint source, int location, int length)
+    {
+        byte* start = (byte*)source + Math.Max(location, 0);
+        int found = length > 0 ? length : BoundedLength(start, MostKeptText);
+        return length <= 0 && found > MostKeptText ? ((nint)start, -1, 0) : ((nint)start, found, TextHash(new ReadOnlySpan<byte>(start, found)));
+    }
+
+    // The length of a text that ends with a zero byte, or more than limit where it's longer, read in blocks of 16 bytes
+    // aligned to 16, which never reach into a page the text doesn't.
+    private static unsafe int BoundedLength(byte* text, int limit)
+    {
+        int at = 0;
+        for (; ((nint)(text + at) & 15) != 0; at++)
+        {
+            if (text[at] == 0)
+            {
+                return at;
+            }
+        }
+
+        while (at <= limit)
+        {
+            uint zeros = Vector128.Equals(Vector128.LoadAligned(text + at), Vector128<byte>.Zero).ExtractMostSignificantBits();
+            if (zeros != 0)
+            {
+                return at + BitOperations.TrailingZeroCount(zeros);
+            }
+
+            at += 16;
+        }
+
+        return at;
     }
 
     // The statement run that a statement starting now runs within, as CountFunction finds it, or zero.
@@ -6656,15 +6707,14 @@ internal static partial class SequenceRangeGuard
         }
 
         // A statement on its own is kept by its text too, as the client sends it again and PostgreSQL plans it anew.
-        ReadOnlySpan<byte> text = StatementBytes((nint)query->sourceText, planned->stmt_location, planned->stmt_len);
-        bool alone = !Within() && text.Length <= MostKeptText;
-        long hash = TextHash((nint)query->sourceText, planned->stmt_location, planned->stmt_len);
+        (nint textStart, int textLength, long hash) = ReadText((nint)query->sourceText, planned->stmt_location, planned->stmt_len);
+        bool alone = !Within() && textLength >= 0 && textLength <= MostKeptText;
         long[]? shape = Within() ? null : ShapeOf(query);
         WorfSettledInsert kept = new()
         {
             Tree = (nint)planned->planTree,
             Text = ((nint)query->sourceText, planned->stmt_location, planned->stmt_len),
-            Bytes = alone ? text.ToArray() : null,
+            Bytes = alone ? new ReadOnlySpan<byte>((byte*)textStart, textLength).ToArray() : null,
             Shape = shape,
             Hash = hash,
             Stamp = (s_tablesStamp, s_version, s_localVersion),
@@ -6690,20 +6740,16 @@ internal static partial class SequenceRangeGuard
     // The longest text of a statement kept by its text.
     private const int MostKeptText = 4096;
 
-    // What the guard kept of a statement on its own with the same text, or null.
-    private static unsafe WorfSettledInsert? KeptByText(QueryDesc* queryDesc)
-    {
-        PlannedStmt* planned = queryDesc->plannedstmt;
-        ReadOnlySpan<byte> text = StatementBytes((nint)queryDesc->sourceText, planned->stmt_location, planned->stmt_len);
-        return s_settledByText.Count > 0 && text.Length <= MostKeptText &&
-            s_settledByText.TryGetValue(TextHash((nint)queryDesc->sourceText, planned->stmt_location, planned->stmt_len), out WorfSettledInsert? kept) &&
-            kept.Bytes is not null && text.SequenceEqual(kept.Bytes) ? kept : null;
-    }
+    // What the guard kept of a statement on its own with the same text, as ReadText read it, or null.
+    private static unsafe WorfSettledInsert? KeptByText((nint Start, int Length, long Hash) text)
+        => s_settledByText.Count > 0 && text.Length >= 0 && text.Length <= MostKeptText &&
+            s_settledByText.TryGetValue(text.Hash, out WorfSettledInsert? kept) &&
+            kept.Bytes is not null && new ReadOnlySpan<byte>((byte*)text.Start, text.Length).SequenceEqual(kept.Bytes) ? kept : null;
 
     // What the guard kept of a statement on its own whose plan has the same shape, or null.
     private static unsafe WorfSettledInsert? KeptByShape(QueryDesc* queryDesc)
         => s_settledByShape.Count > 0 && ShapeInto(queryDesc) &&
-            s_settledByShape.TryGetValue(ShapeHash(Shape), out WorfSettledInsert? kept) && kept.Shape is not null && Shape.SequenceEqual(kept.Shape) ? kept : null;
+            s_settledByShape.TryGetValue((long)s_shapeHash, out WorfSettledInsert? kept) && kept.Shape is not null && Shape.SequenceEqual(kept.Shape) ? kept : null;
 
     // The node whose expression works out the one row a statement the guard keeps writes or gives: an INSERT's rows,
     // or a SELECT's own node.
@@ -6794,8 +6840,10 @@ internal static partial class SequenceRangeGuard
     private static long[] s_shape = new long[256];
     private static int s_shapeLength;
 
-    // The shape last written.
+    // The shape last written, and its hash, as ShapeHash gives it, which Put works out as it writes each word, so that a
+    // statement walks its shape once.
     private static ReadOnlySpan<long> Shape => new(s_shape, 0, s_shapeLength);
+    private static ulong s_shapeHash;
 
     // Writes a word of a shape.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -6807,12 +6855,14 @@ internal static partial class SequenceRangeGuard
         }
 
         s_shape[s_shapeLength++] = word;
+        s_shapeHash = (s_shapeHash ^ (ulong)word) * 1099511628211;
     }
 
     // Writes a plan's shape, as ShapeOf takes it, or tells that the plan has none.
     private static unsafe bool ShapeInto(QueryDesc* query)
     {
         s_shapeLength = 0;
+        s_shapeHash = 14695981039346656037;
         PlannedStmt* planned = query->plannedstmt;
         if (planned is null)
         {
@@ -7080,13 +7130,6 @@ internal static partial class SequenceRangeGuard
         return (long)hash;
     }
 
-    // The bytes of a statement's own text, as its place in the text it came in gives them.
-    private static unsafe ReadOnlySpan<byte> StatementBytes(nint source, int location, int length)
-    {
-        byte* start = (byte*)source + Math.Max(location, 0);
-        return length > 0 ? new ReadOnlySpan<byte>(start, length) : MemoryMarshal.CreateReadOnlySpanFromNullTerminated(start);
-    }
-
     // Whether a step of an expression jumps to another.
     private static unsafe bool HasJumps(ExprState* state)
     {
@@ -7136,9 +7179,10 @@ internal static partial class SequenceRangeGuard
         }
 
         bool within = Within();
+        bool byShape = false;
+        (nint Start, int Length, long Hash) text = ReadText((nint)queryDesc->sourceText, planned->stmt_location, planned->stmt_len);
         if (s_settled.TryGetValue((nint)planned, out WorfSettledInsert? kept) && kept.Tree == (nint)planned->planTree &&
-            kept.Text == ((nint)queryDesc->sourceText, planned->stmt_location, planned->stmt_len) &&
-            kept.Hash != TextHash((nint)queryDesc->sourceText, planned->stmt_location, planned->stmt_len))
+            kept.Text == ((nint)queryDesc->sourceText, planned->stmt_location, planned->stmt_len) && (text.Length < 0 || kept.Hash != text.Hash))
         {
             // Another statement's plan and text took the places of one the guard kept, as PostgreSQL gives the memory of
             // one unnamed statement to the next: it is looked for by its text and shape, as any statement on its own is,
@@ -7155,8 +7199,15 @@ internal static partial class SequenceRangeGuard
             }
 
             // A statement on its own is found by its text, or by its plan's shape, as one whose values the client
-            // writes in each time is.
-            kept = KeptByText(queryDesc) ?? KeptByShape(queryDesc);
+            // writes in each time is. A plan of a kept one's shape has its nodes too, as the shape's walk checks the
+            // node that works its rows out has none under it, so its nodes aren't walked again.
+            kept = KeptByText(text);
+            if (kept is null)
+            {
+                kept = KeptByShape(queryDesc);
+                byShape = kept is not null;
+            }
+
             if (kept is null)
             {
                 return false;
@@ -7164,7 +7215,7 @@ internal static partial class SequenceRangeGuard
         }
 
         if (kept.Stamp != (s_tablesStamp, s_version, s_localVersion) || s_version < 0 || (s_fastSlot is null && kept.Draws.Length > 0) ||
-            !HasPlanNodes(planned->planTree, kept.Nodes) ||
+            (!byShape && !HasPlanNodes(planned->planTree, kept.Nodes)) ||
             Volatile.Read(ref s_fastDraws[WorfFastDraws.Changes]) != s_changesRead || SequenceRanges.LocalVersion != s_localVersion ||
             s_gatingAfterAll || s_namingGrantors || s_countingDown || Worf.InOwnSql || s_gating.Count != 0 || s_gates.Count != 0 ||
             Quiet() || !ReferenceEquals(SearchPath(), kept.SearchPath))
@@ -7488,6 +7539,9 @@ internal static partial class SequenceRangeGuard
         }
 
         made.Clear();
+
+        // A bracket that kept its draws' mark set for those it took from the pool and didn't draw leaves it no more.
+        LeaveFastDraw();
     }
 
     /// <summary>
@@ -7635,13 +7689,19 @@ internal static partial class SequenceRangeGuard
             return false;
         }
 
-        if (s_plainMarks)
+        // A mark still set from a draw before, which kept it across the draws its bracket took from the pool at once, was
+        // seen by every processor as it was set, and only this backend writes it, so it needs no write again: the locked
+        // write that Windows and macOS take for each one cost every row a hundred cycles and more (3403).
+        if (Volatile.Read(ref *s_fastSlot) != 1)
         {
-            Volatile.Write(ref *s_fastSlot, 1);
-        }
-        else
-        {
-            _ = Interlocked.Exchange(ref *s_fastSlot, 1);
+            if (s_plainMarks)
+            {
+                Volatile.Write(ref *s_fastSlot, 1);
+            }
+            else
+            {
+                _ = Interlocked.Exchange(ref *s_fastSlot, 1);
+            }
         }
 
         if (Volatile.Read(ref s_fastDraws[WorfFastDraws.Pending]) != 0 || Volatile.Read(ref s_fastDraws[WorfFastDraws.Changes]) != s_changesRead ||
@@ -7801,12 +7861,19 @@ internal static partial class SequenceRangeGuard
             bracket->Goes = form == GuardedForm ? 0UL : 1UL;
             bracket->Unchecking = form == UncheckedForm ? 1UL : 0UL;
             bracket->Form = form;
+            return;
         }
-        else if (form != bracket->Form)
+
+        if (form != bracket->Form)
         {
             step[1] = form == OwnForm ? bracket->Own : form == UncheckedForm ? bracket->Unchecked : bracket->Guarded;
             bracket->Form = form;
         }
+
+        // The step after the draw counts it under way no more, unless the bracket has more of the draws it took from the
+        // pool at once to draw, for which the mark stays: a switch waits at most for a take's rows, and each of them
+        // still checks for a switch pending and a change to the blocks before it draws.
+        step[2].d.constval.value = form != GuardedForm && bracket->Pooled > 0 ? 1UL : 0UL;
     }
 
     // Deals with the expressions that started a call in a subtransaction that aborts before PL/pgSQL told of a
@@ -8064,12 +8131,14 @@ internal static partial class SequenceRangeGuard
         s_hookedCallRead = true;
     }
 
-    // What shared memory holds for the draws that hold no gate, where this backend has it, found once.
+    // What shared memory holds for the draws that hold no gate, where this backend has it, found once: Ankus gives the
+    // address for the backend's life, for code PostgreSQL calls directly, as the draw step and the fmgr hook are, where
+    // a lease for each row would cost the draw more than the draw.
     private static unsafe long* Shared()
     {
         if (s_fastDraws is null)
         {
-            s_fastDraws = (long*)FastDraws.Read(static (in shared) => (nint)Unsafe.AsPointer(ref Unsafe.AsRef(in shared)));
+            s_fastDraws = (long*)FastDraws.DangerousGetPointer();
         }
 
         return s_fastDraws;
@@ -8091,7 +8160,7 @@ internal static partial class SequenceRangeGuard
     {
         if (s_pools is null)
         {
-            s_pools = (long*)DrawPools.Read(static (in shared) => (nint)Unsafe.AsPointer(ref Unsafe.AsRef(in shared)));
+            s_pools = (long*)DrawPools.DangerousGetPointer();
         }
 
         return s_pools;
@@ -8598,6 +8667,8 @@ internal static partial class SequenceRangeGuard
     // drawn from without its gate yet is checked first, as a call that starts is.
     private static unsafe ulong GuardedNextval(FunctionCallInfoBaseData* fcinfo)
     {
+        // A draw that goes through the guard counts under way no more where a bracket kept the mark set.
+        LeaveFastDraw();
         CatchUpTransaction();
         if (s_handedOff != 0 && s_handedOff == (nint)fcinfo->flinfo)
         {
@@ -13513,6 +13584,9 @@ internal static partial class SequenceRangeGuard
     // taken as a cursor's row runs is let go as the loop over the cursor runs, under another.
     private static unsafe LockAcquireResult AcquireGate(uint seqoid, int mode, bool nowait)
     {
+        // A mark this backend kept set for the draws its brackets took from a pool at once, which a switch waits for while
+        // it holds the gate, is let go before the backend waits for the gate.
+        LeaveFastDraw();
         LOCKTAG tag = GateTag(seqoid);
         ResourceOwnerData* current = NativeGlobals.CurrentResourceOwner;
         NativeGlobals.CurrentResourceOwner = NativeGlobals.TopTransactionResourceOwner;
@@ -14453,7 +14527,14 @@ internal static partial class SequenceRangeGuard
     /// <param name="written">The tables the statement writes.</param>
     internal static void HoldOffWorfDrop(List<uint> written)
     {
-        if (written.Count == 0 || s_dropHeldAt == (Lxid(), SubtransactionId()) || Worf.CatalogOid("sequence_range") == 0)
+        // While no drop is under way, a transaction that writes is held off without the lock whatever it writes, before
+        // the guard looks at its tables' triggers or its subtransaction, which may call into PostgreSQL.
+        if (written.Count == 0 || HeldOffWithoutLock())
+        {
+            return;
+        }
+
+        if (s_dropHeldAt == (Lxid(), SubtransactionId()) || Worf.CatalogOid("sequence_range") == 0)
         {
             return;
         }
@@ -14469,17 +14550,24 @@ internal static partial class SequenceRangeGuard
     }
 
     /// <summary>
-    /// Holds off worf's drop for the transaction of a statement that draws from a managed sequence into a guarded table,
-    /// sharing the advisory lock the drop takes alone, or fails it at once while a drop holds the lock or waits for it,
-    /// so that statements that keep starting don't keep taking the tables the drop waits for.
+    /// Holds off worf's drop for the transaction of a statement that draws from a managed sequence into a guarded table.
+    /// While no drop is under way the statement goes on without a lock: it reads the count of drops under way with a
+    /// full barrier, after its transaction began, and a drop raises the count before it waits for every transaction of
+    /// its database, so either the statement sees the count raised or the drop sees its transaction and waits for it, a
+    /// wait PostgreSQL's deadlock detector sees. The advisory lock each such transaction took, which can't take
+    /// PostgreSQL's fast path, cost it 2,245 instructions and 160 more as it ended, and a RowShareLock that could still
+    /// cost 2,000. While a drop is under way the statement shares the lock the drop takes alone, or fails at once while a
+    /// drop holds it or waits for it, so that statements that keep starting don't keep taking the tables the drop waits
+    /// for; and a transaction that went on without the lock takes it as it's prepared, as a prepared transaction has
+    /// no transaction the drop could wait for, as <see cref="HoldOffWorfDropForPrepare"/> does.
     /// </summary>
     private static unsafe void HoldOffWorfDrop()
     {
         // The lock stays until the transaction ends, or the subtransaction that took it aborts: a statement of the same
         // subtransaction holds it already, and each statement of a PL/pgSQL loop took it again, which cost 860
-        // instructions.
-        (uint, uint) at = (Lxid(), SubtransactionId());
-        if (s_dropHeldAt == at)
+        // instructions. A transaction that went on without it is waited for whole.
+        uint lxid = Lxid();
+        if (HeldOffWithoutLock() || s_dropHeldAt == (lxid, SubtransactionId()))
         {
             return;
         }
@@ -14495,11 +14583,56 @@ internal static partial class SequenceRangeGuard
             return;
         }
 
-        s_dropHeldAt = at;
+        s_dropHeldAt = (lxid, SubtransactionId());
+    }
+
+    // Whether this transaction holds off worf's drop without the lock: it did so already, or no drop is under way, as the
+    // count of drops read with a full barrier says, and it does so from now on.
+    private static unsafe bool HeldOffWithoutLock()
+    {
+        uint lxid = Lxid();
+        if (s_droplessAt == lxid)
+        {
+            return true;
+        }
+
+        if (s_dropsUnderWay is null)
+        {
+            s_dropsUnderWay = WorfDropsUnderWay.DangerousGetPointer();
+        }
+
+        if (Interlocked.CompareExchange(ref *s_dropsUnderWay, 0, 0) != 0)
+        {
+            return false;
+        }
+
+        s_droplessAt = lxid;
+        return true;
     }
 
     // The transaction and subtransaction in which this backend last took the lock that holds off worf's drop.
     private static (uint Lxid, uint Subtransaction) s_dropHeldAt;
+
+    // The transaction in which this backend last held off worf's drop without the lock, and where shared memory counts
+    // the drops under way, for the backend's life.
+    private static uint s_droplessAt;
+    private static unsafe int* s_dropsUnderWay;
+
+    /// <summary>
+    /// Has a transaction that held off worf's drop without the lock take the lock as it's prepared, waiting for a drop
+    /// under way: once prepared it has no transaction a drop could wait for, and the lock stays with it until it ends.
+    /// </summary>
+    internal static unsafe void HoldOffWorfDropForPrepare()
+    {
+        if (s_droplessAt != Lxid())
+        {
+            return;
+        }
+
+        LOCKTAG tag = WorfDropTag();
+        _ = NativeMethods.LockAcquire(&tag, ShareLock, false, false);
+        s_droplessAt = 0;
+    }
 
     /// <summary>
     /// Checks whether this transaction holds one of worf's tables, as one that read them or reserved a block does, which
@@ -14519,11 +14652,58 @@ internal static partial class SequenceRangeGuard
     /// Takes, for worf's drop, the lock statements that draw into guarded tables share, alone, waiting for them as for a
     /// lock, until the transaction ends.
     /// </summary>
-    internal static unsafe void TakeWorfDropLock()
+    /// <param name="triggers">Whether the drop drops the guard's triggers, as one with CASCADE does: without, PostgreSQL
+    /// refuses it while any guarded table has them, so it has no transaction to wait for that wrote one, and it's refused
+    /// at once rather than after the transactions of its database.</param>
+    internal static unsafe void TakeWorfDropLock(bool triggers)
     {
+        // The count of drops under way is raised first, so that a statement that writes a guarded table from now on
+        // takes the lock, and lowered once as the transaction ends, committed, aborted or prepared, as a prepared drop
+        // holds the tables the writes wait for.
+        if (!s_raisedDrops)
+        {
+            _ = PgAtomic.Increment(WorfDropsUnderWay);
+            s_raisedDrops = true;
+            foreach (PgTransactionEvent ending in new[] { PgTransactionEvent.Commit, PgTransactionEvent.Abort, PgTransactionEvent.Prepare })
+            {
+                _ = PgTransaction.RegisterCallback(ending, LowerDrops);
+            }
+        }
+
         LOCKTAG tag = WorfDropTag();
         _ = NativeMethods.LockAcquire(&tag, ExclusiveLock, false, false);
+
+        // Then it waits for every transaction of its database that was running as it raised the count, which may have
+        // written a guarded table without the lock, as CREATE INDEX CONCURRENTLY waits for older transactions.
+        if (!triggers)
+        {
+            return;
+        }
+
+        int count;
+        VirtualTransactionId* running = NativeMethods.GetCurrentVirtualXIDs(0, false, false, ProcIsAutovacuum | ProcInVacuum, &count);
+        for (int i = 0; i < count; i++)
+        {
+            _ = NativeMethods.VirtualXactLock(running[i], true);
+        }
     }
+
+    // Whether this backend raised the count of drops under way for its transaction.
+    private static bool s_raisedDrops;
+
+    // Lowers the count of drops under way that this backend's drop raised, once.
+    private static void LowerDrops()
+    {
+        if (s_raisedDrops)
+        {
+            s_raisedDrops = false;
+            _ = PgAtomic.Decrement(WorfDropsUnderWay);
+        }
+    }
+
+    // PROC_IS_AUTOVACUUM and PROC_IN_VACUUM from storage/proc.h, whose transactions write no guarded table.
+    private const int ProcIsAutovacuum = 0x01;
+    private const int ProcInVacuum = 0x02;
 
     // Names the lock worf's drop takes alone and statements that draw into guarded tables share, an advisory lock of the
     // database's in the lock method worf's gates take, which pg_locks shows with its keys.

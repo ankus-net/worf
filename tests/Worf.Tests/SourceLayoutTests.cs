@@ -42,15 +42,13 @@ public sealed class SourceLayoutTests
     /// No static of worf's keeps an address a shared-memory reader lent it (3600): Ankus lends a PgShared value's
     /// reference only for its reader's callback, under a lease that keeps the segment from being retired, and its
     /// ordinary fields are read-only after initialization. The node's fence count, which every write reads, was such an
-    /// address, written with Interlocked outside any lease; it is a PgAtomic now, whose every read and change opens its
-    /// own lease. The draw path's counters and pools stay where their readers found them: the draw step and the fmgr
-    /// hook run straight from PostgreSQL's interpreter for each row, where they can open no lease and call nothing of
-    /// Ankus's, so those two are the only ones.
+    /// address, written with Interlocked outside any lease, and so were the draw path's counters and pools, which the
+    /// draw step and the fmgr hook write for each row. The fence count is a PgAtomic now, and the draw path takes the
+    /// address Ankus gives for the backend's life, through DangerousGetPointer, for code PostgreSQL calls directly.
     /// </summary>
     [TestMethod]
     public void SharedMemoryAddressesStayWithinTheirReaders()
     {
-        string[] drawPath = ["s_fastDraws", "s_pools"];
         List<string> findings = [];
         foreach (string file in Directory.EnumerateFiles(Path.Join(RepositoryPaths.Root, "src"), "*.cs", SearchOption.AllDirectories))
         {
@@ -58,8 +56,7 @@ public sealed class SourceLayoutTests
             for (int index = 0; index < lines.Length; index++)
             {
                 string line = lines[index];
-                if (line.Contains(".Read(", StringComparison.Ordinal) && line.Contains("Unsafe.AsPointer(", StringComparison.Ordinal) &&
-                    !drawPath.Any(name => line.TrimStart().StartsWith($"{name} = ", StringComparison.Ordinal)))
+                if (line.Contains(".Read(", StringComparison.Ordinal) && line.Contains("Unsafe.AsPointer(", StringComparison.Ordinal))
                 {
                     findings.Add($"{Path.GetRelativePath(RepositoryPaths.Root, file)}:{index + 1}: {line.Trim()}");
                 }

@@ -471,6 +471,12 @@ internal static unsafe partial class Executor
 #endif
         Node* parsetree = pstmt->utilityStmt;
 
+        // A transaction that held off worf's drop without its lock takes the lock as it's prepared.
+        if (parsetree->type == NodeTag.T_TransactionStmt && ((TransactionStmt*)parsetree)->kind == TransactionStmtKind.TRANS_STMT_PREPARE)
+        {
+            SequenceRangeGuard.HoldOffWorfDropForPrepare();
+        }
+
         // A copy of a table's index on this node alone, which CREATE TABLE ... LIKE builds as a statement of its own, is
         // left out, as the other nodes have no such index to copy.
         if (context == ProcessUtilityContext.PROCESS_UTILITY_SUBCOMMAND && parsetree->type == NodeTag.T_IndexStmt &&
@@ -885,7 +891,10 @@ internal static unsafe partial class Executor
                 RecordDroppedColumn(objectId, subId);
                 if (subId == 0 && NativeMethods.get_rel_relkind(objectId) == (sbyte)'S')
                 {
-                    Elevated.Run(() => SequenceRanges.NoteDropped(objectId));
+                    // A lambda that captured the parameter had C# allocate its closure as every call of the hook began,
+                    // as PostgreSQL makes one for each function it runs to fold a statement's constants (3701).
+                    uint sequence = objectId;
+                    Elevated.Run(() => SequenceRanges.NoteDropped(sequence));
                 }
             }
 
@@ -1227,6 +1236,34 @@ internal static unsafe partial class Executor
         SequenceRangeGuard.TakeOffEndCallback();
 #endif
 
+        // A statement that reads no table and calls no function, as SELECT 1 and a SELECT of constants do, holds nothing
+        // the guard follows, writes or counts, and starts as PostgreSQL starts it, after one test of its plan, before any
+        // of the counting by transaction: that counting and the guard's look at the plan cost SELECT 1 543 instructions
+        // in 14 functions, and 53 instruction-cache misses.
+        if (ReadsAndCallsNothing(queryDesc) && !Worf.InOwnSql)
+        {
+            // The run, finish and end hooks leave their chains for it too, unless a statement the guard follows runs,
+            // whose end they wait for, as they do for a statement the guard leaves alone. Its transaction counts
+            // among those that needed nothing the session keeps, which the session lets go after 16 of them.
+            if (s_runHooksOut != (RunOut | FinishOut | EndOut) && !SequenceRangeGuard.FollowsAny)
+            {
+                TakeRunHooksOut(RunOut | FinishOut | EndOut);
+            }
+
+            SequenceRangeGuard.CountUnfollowed();
+
+            if (!s_nextExecutorStartHook.IsNull)
+            {
+                s_nextExecutorStartHook.Invoke(queryDesc, eflags);
+            }
+            else
+            {
+                NativeMethods.standard_ExecutorStart(queryDesc, eflags);
+            }
+
+            return;
+        }
+
         // A statement the guard leaves alone, which starts while it follows no other, passes the run, finish and end
         // hooks by, which leave their chains for it where worf's leads each.
         if (!SequenceRangeGuard.FollowsAny && SequenceRangeGuard.Unfollowed(queryDesc, eflags))
@@ -1271,6 +1308,40 @@ internal static unsafe partial class Executor
             written.Clear();
             s_freeWritten.Push(written);
         }
+    }
+
+    // Whether a statement is a SELECT whose plan is one Result node of constants and parameters, with no condition,
+    // subquery or function, which reads no table and calls nothing.
+    private static bool ReadsAndCallsNothing(QueryDesc* queryDesc)
+    {
+        PlannedStmt* planned = queryDesc->plannedstmt;
+        if (planned is null || planned->commandType != CmdType.CMD_SELECT || planned->invalItems is not null || planned->subplans is not null)
+        {
+            return false;
+        }
+
+        Plan* top = planned->planTree;
+        if (top is null || top->type != NodeTag.T_Result || top->lefttree is not null || top->initPlan is not null)
+        {
+            return false;
+        }
+
+        if (top->qual is not null || ((Result*)top)->resconstantqual is not null || planned->rowMarks is not null)
+        {
+            return false;
+        }
+
+        List* targets = top->targetlist;
+        for (int i = 0; targets is not null && i < targets->length; i++)
+        {
+            Node* value = (Node*)((TargetEntry*)targets->elements[i].ptr_value)->expr;
+            if (value is null || value->type is not (NodeTag.T_Const or NodeTag.T_Param))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     // The lists of written tables free to use again, as statements the guard follows start.
@@ -1712,7 +1783,7 @@ internal static unsafe partial class Executor
     {
         // The drop says it's under way first, so that statements waiting for a block, which hold the tables it waits for,
         // stop waiting rather than hold it up.
-        SequenceRangeGuard.TakeWorfDropLock();
+        SequenceRangeGuard.TakeWorfDropLock(triggers);
         List<uint> relids = [.. Elevated.Run(() => Worf.Read("""
             SELECT c.oid FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_class c ON c.oid = d.objid
                 JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid AND e.extname = 'worf'

@@ -832,25 +832,47 @@ internal static partial class Worf
     internal static unsafe uint CatalogOid(string table)
     {
         // A catalog found, or found missing, stays so until a table or a schema changes, which the sequence range
-        // guard hears of: every statement asks for several, and a lookup makes two copies of a name each time.
-        if (s_catalogs.TryGetValue(table, out uint found))
+        // guard hears of: every statement asks for several, and a lookup makes two copies of a name each time. Callers
+        // name the catalogs with literals, which are one string each, so a name is found by its reference first: a
+        // dictionary's hash of the name cost each statement 200 instructions.
+        for (int i = 0; i < s_catalogCount; i++)
         {
-            return found;
+            if (ReferenceEquals(s_catalogNames[i], table))
+            {
+                return s_catalogOids[i];
+            }
+        }
+
+        for (int i = 0; i < s_catalogCount; i++)
+        {
+            if (string.Equals(s_catalogNames[i], table, StringComparison.Ordinal))
+            {
+                return s_catalogOids[i];
+            }
         }
 
         SequenceRangeGuard.WatchCatalogs();
         uint nspoid = NativeMethods.get_namespace_oid(PStrDup(ExtensionName), true);
-        found = nspoid == 0 ? 0 : NativeMethods.get_relname_relid(PStrDup(table), nspoid);
-        s_catalogs[table] = found;
+        uint found = nspoid == 0 ? 0 : NativeMethods.get_relname_relid(PStrDup(table), nspoid);
+        if (s_catalogCount == s_catalogNames.Length)
+        {
+            s_catalogCount = 0;
+        }
+
+        s_catalogNames[s_catalogCount] = table;
+        s_catalogOids[s_catalogCount++] = found;
         return found;
     }
 
-    private static readonly Dictionary<string, uint> s_catalogs = [];
+    // The catalogs CatalogOid found, or found missing, as many as s_catalogCount says.
+    private static readonly string?[] s_catalogNames = new string?[32];
+    private static readonly uint[] s_catalogOids = new uint[32];
+    private static int s_catalogCount;
 
     /// <summary>
     /// Forgets where worf's catalogs are, as a table or a schema changes.
     /// </summary>
-    internal static void ForgetCatalogs() => s_catalogs.Clear();
+    internal static void ForgetCatalogs() => s_catalogCount = 0;
 
     /// <summary>
     /// Reads a setting's display value, as <c>GetConfigOptionByName</c> returns it.

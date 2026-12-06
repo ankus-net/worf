@@ -6509,12 +6509,15 @@ public sealed partial class SequenceRangeTests
     /// 1,000 such INSERTs, sent 3 times, takes less than 1.3 times as long: each of its statements still passes the
     /// start hook, a round trip through Ankus of about 1,540 instructions on 0.2.37 and 350 of worf's own, a tenth of
     /// the 18,700 an INSERT takes without worf, which with the cache misses the round trip adds took 1.18 to 1.21 times
-    /// as long. Such statements allocate nothing on the .NET heap: after the forms, as many again add less than 4 kB,
-    /// the first statements' caches aside. Each form runs in sessions of its own, in turn, a round's statements sent at
-    /// once, each its own transaction, and the median of its eight rounds, each against the database without worf's
-    /// beside it, counts, after two that warm the sessions up, measured again in new sessions, four times at most,
-    /// before it counts as slow. The test's threads stay on one processor as it measures, as OneProcessor says. Commits
-    /// don't wait for the disk. The test runs alone, as other tests' load hides the difference, and on every version.
+    /// as long. Such statements allocate nothing on the .NET heap, and neither do new-text statements over the managed
+    /// sequence, a SELECT nextval and an INSERT whose default draws: after 500 of each, the forms but the DO block, as
+    /// many again add less than 4 kB, the first statements' caches aside. The object access hook allocated a closure
+    /// each time PostgreSQL ran it, as it does to cast each such INSERT's value as it plans it (3701). Each form runs
+    /// in sessions of its own, in turn, a round's statements sent at once, each its own transaction, and the median of
+    /// its eight rounds, each against the database without worf's beside it, counts, after two that warm the sessions
+    /// up, measured again in new sessions, four times at most, before it counts as slow. The test's threads stay on one
+    /// processor as it measures, as OneProcessor says. Commits don't wait for the disk. The test runs alone, as other
+    /// tests' load hides the difference, and on every version.
     /// </summary>
     /// <returns>The test.</returns>
     [TestMethod]
@@ -6534,6 +6537,7 @@ public sealed partial class SequenceRangeTests
             {Tables}
             CREATE SEQUENCE s1;
             SELECT worf.enable_sequence_range('s1', participants := '{"{}"}', range_size := 100000000);
+            CREATE TABLE dt (id bigint DEFAULT nextval('s1'), v bigint);
             """, token);
         _ = await nodeA.SafePsqlAsync(Database, "CREATE DATABASE unmanaged", token);
         _ = await nodeA.SafePsqlAsync("unmanaged", $"CREATE EXTENSION worf; {Tables}", token);
@@ -6650,17 +6654,22 @@ public sealed partial class SequenceRangeTests
             return JsonNode.Parse((string)(await read.ExecuteScalarAsync(token))!)!["allocated"]!.GetValue<long>();
         }
 
+        // The statements over the managed sequence with a new text each, as worf's own database runs them, which go by
+        // what the guard kept of them, are counted too (3701): each INSERT's value, an integer into a bigint, is cast as
+        // PostgreSQL plans it, which runs the object access hook.
         async Task SendFormsAsync()
         {
-            foreach ((_, string statement, int times, _) in forms)
+            foreach (string statement in forms.Select(form => form.Statement).Where(statement => !statement.StartsWith("DO", StringComparison.Ordinal))
+                .Concat(["INSERT INTO dt (v) VALUES ({0})", "SELECT nextval('s1'), {0}"]))
             {
                 await using NpgsqlBatch batch = new(counted) { EnableErrorBarriers = true, Timeout = 120 };
-                for (int i = 0; i < times; i++)
+                for (int i = 0; i < 500; i++)
                 {
-                    batch.BatchCommands.Add(new NpgsqlBatchCommand(string.Format(CultureInfo.InvariantCulture, statement, next + i, ((next + i) % 100000) + 1)));
+                    batch.BatchCommands.Add(new NpgsqlBatchCommand(statement.Replace("{0}", (next + i).ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)
+                        .Replace("{1}", (((next + i) % 100000) + 1).ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)));
                 }
 
-                next += times;
+                next += 500;
                 _ = await batch.ExecuteNonQueryAsync(token);
             }
         }
