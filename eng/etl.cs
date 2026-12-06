@@ -1,8 +1,9 @@
 // Reads the traces profile.cs writes: for each, the CPU samples of the measured session's process, by module and by
 // function, as microseconds a statement, and for each form what the sides over a sequence in worf's database spent
-// beyond the side in the database without worf. worf's symbols come from the publication's PDB, Windows' from
-// Microsoft's symbol server; PostgreSQL's packages ship none, so its frames show as its module.
-// Usage: dotnet run eng/etl.cs -- --traces <directory> --symbols <directory> [--top <count>]
+// beyond the side in the database without worf. worf's symbols come from the publication's PDB, PostgreSQL's from the
+// directories given, as a build from source writes them, and Windows' from Microsoft's symbol server. Where a frame
+// of PostgreSQL's has no symbol, it is told by the innermost function of worf's that called into it.
+// Usage: dotnet run eng/etl.cs -- --traces <directory> --symbols <directories, apart by semicolons> [--top <count>]
 
 #:package Microsoft.Windows.EventTracing.Processing.All
 #:property PublishAot=false
@@ -61,6 +62,21 @@ foreach (string etl in Directory.EnumerateFiles(traces, "*.etl").Order(StringCom
         total += microseconds;
         string module = sample.Image?.FileName ?? "?";
         string function = sample.TopStackFrame.Symbol?.FunctionName ?? "?";
+
+        // PostgreSQL's packages ship no symbols, so its frames are told by the innermost function of worf's that called
+        // into it, where one did.
+        if (function == "?" && sample.Stack is not null)
+        {
+            foreach (Microsoft.Windows.EventTracing.Symbols.StackFrame frame in sample.Stack.Frames)
+            {
+                if (frame.Image?.FileName is "worf.dll" && frame.Symbol?.FunctionName is { } caller)
+                {
+                    function = $"? under {caller}";
+                    break;
+                }
+            }
+        }
+
         modules[module] = modules.GetValueOrDefault(module) + microseconds;
         functions[$"{module}!{function}"] = functions.GetValueOrDefault($"{module}!{function}") + microseconds;
     }

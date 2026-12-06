@@ -242,7 +242,7 @@ jobs:
     name: Profile PostgreSQL 18 on win-x64
     if: inputs.profile == true
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 50
     defaults:
       run:
         shell: bash
@@ -254,6 +254,26 @@ jobs:
           platform: win-x64
           postgresql: 18
           release: false
+
+      # PostgreSQL's Windows packages ship no symbols, so the profile builds the same release from source with Visual
+      # Studio's compiler, as debugoptimized, which writes PDBs beside the binaries, and registers it for worf's build,
+      # so that its difference names PostgreSQL's functions.
+      - name: Build PostgreSQL with symbols
+        shell: pwsh
+        run: |
+          $packaged = (Get-Content "$HOME/.ankus/config.json" | ConvertFrom-Json).pg18
+          $version = (& $packaged --version).Split(' ')[1]
+          Invoke-WebRequest "https://ftp.postgresql.org/pub/source/v$version/postgresql-$version.tar.bz2" -OutFile "$env:RUNNER_TEMP\postgresql.tar.bz2"
+          tar -xjf "$env:RUNNER_TEMP\postgresql.tar.bz2" -C "$env:RUNNER_TEMP"
+          python -m pip install --quiet meson ninja
+          choco install winflexbison3 --no-progress -y
+          $studio = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $prefix = "$env:RUNNER_TEMP\postgresql-symbols"
+          # Git's MSYS Perl, also on the PATH, rewrites the MSVC tools' /options as paths.
+          cmd /c "call `"$studio\VC\Auxiliary\Build\vcvars64.bat`" && set PATH=C:\Strawberry\perl\bin;%PATH% && cd /d $env:RUNNER_TEMP\postgresql-$version && meson setup build --buildtype=debugoptimized --prefix=$prefix && ninja -C build install"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          dotnet ankus init --pg18 "$prefix\bin\pg_config.exe"
+          "POSTGRESQL_SYMBOLS=$prefix\bin" >> $env:GITHUB_ENV
 
       - name: Build
         run: dotnet ankus build --pg 18 --project src/Worf/Worf.csproj
@@ -296,7 +316,7 @@ jobs:
         run: dotnet run eng/profile.cs -- --port 5790 --output artifacts/profile
 
       - name: Read the traces
-        run: dotnet run eng/etl.cs -- --traces artifacts/profile --symbols "$(cygpath -w "$PWD/src/Worf/bin/ankus/pg18/win-x64/Release")"
+        run: dotnet run eng/etl.cs -- --traces artifacts/profile --symbols "$(cygpath -w "$PWD/src/Worf/bin/ankus/pg18/win-x64/Release");$POSTGRESQL_SYMBOLS"
 
       - name: Save the traces
         if: always()
