@@ -1,13 +1,14 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
 
 namespace Worf.Tests;
 
 /// <summary>
 /// What a server process has used so far: its CPU and the part of it spent in the kernel, and on Linux its minor page
 /// faults, the time it waited, runnable, for a processor and the times it slept, from its scheduler statistics. Elsewhere
-/// the CPU is the processor time the system gives, which Windows counts in ticks of 15.6 ms, and the faults, waits and
-/// sleeps are zero. A cost test reports what each side's server used over the rounds it measured, which tells work the
+/// the CPU is the processor time the system gives, which Windows counts in ticks of 15.6 ms, so on Windows the cycles
+/// its processors ran it count, and the faults, waits and sleeps are zero. A cost test reports what each side's server used over the rounds it measured, which tells work the
 /// statements cost from time their server waited, a wait for a processor from one for anything else, and the kernel's
 /// work of mapping memory afresh, as glibc's thresholds can leave a session to, from the statements' own, as
 /// <see cref="MallocThresholds"/> says.
@@ -17,7 +18,8 @@ namespace Worf.Tests;
 /// <param name="Faults">The minor page faults.</param>
 /// <param name="Waited">The time spent runnable on no processor, in the same ticks.</param>
 /// <param name="Slept">The times the process slept.</param>
-internal readonly record struct BackendUse(long Cpu, long Kernel, long Faults, long Waited, long Slept)
+/// <param name="Cycles">On Windows, the processor cycles the process ran, as QueryProcessCycleTime gives them.</param>
+internal readonly partial record struct BackendUse(long Cpu, long Kernel, long Faults, long Waited, long Slept, long Cycles = 0)
 {
     /// <summary>
     /// Reads what a process has used so far.
@@ -42,9 +44,16 @@ internal readonly record struct BackendUse(long Cpu, long Kernel, long Faults, l
                 long.Parse(fields[7], CultureInfo.InvariantCulture), long.Parse(stats[1], CultureInfo.InvariantCulture) / 100, slept);
         }
 
+        // Windows counts a process's processor time in ticks of 15.6 ms, which tell nothing of a statement's work, and
+        // its processors' cycles exactly, as QueryProcessCycleTime gives them.
         using Process server = Process.GetProcessById(pid);
-        return new BackendUse(server.TotalProcessorTime.Ticks, server.PrivilegedProcessorTime.Ticks, 0, 0, 0);
+        long cycles = OperatingSystem.IsWindows() && QueryProcessCycleTime(server.Handle, out ulong counted) ? (long)counted : 0;
+        return new BackendUse(server.TotalProcessorTime.Ticks, server.PrivilegedProcessorTime.Ticks, 0, 0, 0, cycles);
     }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool QueryProcessCycleTime(nint process, out ulong cycles);
 
     /// <summary>
     /// Gives what a process used between two reads.
@@ -53,7 +62,8 @@ internal readonly record struct BackendUse(long Cpu, long Kernel, long Faults, l
     /// <param name="before">The earlier one.</param>
     /// <returns>What it used between them.</returns>
     public static BackendUse operator -(BackendUse after, BackendUse before) =>
-        new(after.Cpu - before.Cpu, after.Kernel - before.Kernel, after.Faults - before.Faults, after.Waited - before.Waited, after.Slept - before.Slept);
+        new(after.Cpu - before.Cpu, after.Kernel - before.Kernel, after.Faults - before.Faults, after.Waited - before.Waited, after.Slept - before.Slept,
+            after.Cycles - before.Cycles);
 
     /// <summary>
     /// Adds what a process used over two stretches.
@@ -62,7 +72,8 @@ internal readonly record struct BackendUse(long Cpu, long Kernel, long Faults, l
     /// <param name="second">The second's.</param>
     /// <returns>Both.</returns>
     public static BackendUse operator +(BackendUse first, BackendUse second) =>
-        new(first.Cpu + second.Cpu, first.Kernel + second.Kernel, first.Faults + second.Faults, first.Waited + second.Waited, first.Slept + second.Slept);
+        new(first.Cpu + second.Cpu, first.Kernel + second.Kernel, first.Faults + second.Faults, first.Waited + second.Waited, first.Slept + second.Slept,
+            first.Cycles + second.Cycles);
 
     /// <summary>
     /// Describes what a process used, as a cost test reports it.
@@ -71,5 +82,7 @@ internal readonly record struct BackendUse(long Cpu, long Kernel, long Faults, l
     public override string ToString() => OperatingSystem.IsLinux()
         ? string.Create(CultureInfo.InvariantCulture,
             $"{Cpu / 1e4:F1} ms CPU, {Kernel / 1e4:F0} ms of it in the kernel, {Faults} page faults, {Waited / 1e4:F1} ms waiting for a processor, {Slept} sleeps")
-        : string.Create(CultureInfo.InvariantCulture, $"{Cpu / 1e4:F1} ms CPU, {Kernel / 1e4:F1} ms of it in the kernel");
+        : OperatingSystem.IsWindows()
+            ? string.Create(CultureInfo.InvariantCulture, $"{Cycles / 1e6:F1} million cycles, {Cpu / 1e4:F1} ms CPU, {Kernel / 1e4:F1} ms of it in the kernel")
+            : string.Create(CultureInfo.InvariantCulture, $"{Cpu / 1e4:F1} ms CPU, {Kernel / 1e4:F1} ms of it in the kernel");
 }

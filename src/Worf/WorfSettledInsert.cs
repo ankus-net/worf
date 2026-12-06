@@ -85,6 +85,14 @@ internal sealed class WorfSettledInsert
     internal (long Version, long Local) ReadyAt { get; set; } = (-1, -1);
 
     /// <summary>
+    /// Gets or sets the statement run, the versions of the blocks and of this backend's own changes, and the count of
+    /// changes to the command's drawers, at which every sequence the statement draws from was last found ready for a
+    /// statement within another: managed, unmoved, its grantor heard from, drawn from without its gate and counted
+    /// for the run.
+    /// </summary>
+    internal (nint Run, long Version, long Local, long Changes) ReadyWithin { get; set; } = (0, -1, -1, -1);
+
+    /// <summary>
     /// Gets the entry's number, which no other entry of the backend has.
     /// </summary>
     internal long Number { get; } = ++s_numbers;

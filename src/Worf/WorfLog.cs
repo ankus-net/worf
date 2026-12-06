@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace Worf;
 
 /// <summary>
@@ -12,6 +14,44 @@ internal static class WorfLog
     /// </summary>
     /// <param name="message">The message.</param>
     internal static void Debug1(string message) => PgLog.Debug1(Worf.Shown(message));
+
+    /// <summary>
+    /// Gets whether a message at DEBUG1 would be written, to the server's log or the client, read from PostgreSQL's
+    /// log_min_messages and client_min_messages themselves, as is_log_level_output and elog's client check read them:
+    /// the guard notes which way each statement went only then, as the cost tests read, so that the notes cost a
+    /// statement that isn't noted two loads and a compare. A call of message_level_is_interesting cost it 73
+    /// instructions. PostgreSQL 19 keeps a level for each kind of process, read at this one's.
+    /// </summary>
+    internal static unsafe bool WritesDebug1
+    {
+        get
+        {
+            if (!s_levelsRead)
+            {
+                ReadLevels();
+            }
+
+            return (s_logLevel is not null && *s_logLevel <= Debug1Level) || (s_clientLevel is not null && *s_clientLevel <= Debug1Level);
+        }
+    }
+
+    // DEBUG1 from utils/elog.h, the same on every version.
+    private const int Debug1Level = 14;
+
+    private static unsafe int* s_logLevel;
+    private static unsafe int* s_clientLevel;
+    private static bool s_levelsRead;
+
+    private static unsafe void ReadLevels()
+    {
+        nint program = NativeLibrary.GetMainProgramHandle();
+        s_logLevel = NativeLibrary.TryGetExport(program, "log_min_messages", out nint log) ? (int*)log : null;
+#if ANKUS_PG19
+        s_logLevel = s_logLevel is null || !NativeLibrary.TryGetExport(program, "MyBackendType", out nint kind) ? null : s_logLevel + *(int*)kind;
+#endif
+        s_clientLevel = NativeLibrary.TryGetExport(program, "client_min_messages", out nint client) ? (int*)client : null;
+        s_levelsRead = true;
+    }
 
     /// <summary>
     /// Writes a message at DEBUG2.

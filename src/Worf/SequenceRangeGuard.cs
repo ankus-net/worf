@@ -262,45 +262,6 @@ internal static partial class SequenceRangeGuard
         }
     }
 
-    // Whether the backend's callbacks that let a draw under way go as a transaction or a subtransaction aborts are on.
-    private static bool s_abortCallbacksOn;
-
-    // Takes on, once for the backend, callbacks of PostgreSQL's own that call into nothing of PostgreSQL's or of the
-    // runtime's: a draw a bracket counted under way, which failed before the step after it ran, is under way no more
-    // as its transaction or subtransaction aborts, so a statement that left nothing else in shared memory needs no
-    // callback of the guard's, which costs every event of its transaction a call into worf.
-    private static unsafe void TakeOnAbortCallbacks()
-    {
-        if (s_abortCallbacksOn)
-        {
-            return;
-        }
-
-        s_abortCallbacksOn = true;
-        NativeMethods.RegisterXactCallback(new XactCallback((delegate* unmanaged[Cdecl]<XactEvent, void*, void>)&DrawAborted), null);
-        NativeMethods.RegisterSubXactCallback(new SubXactCallback((delegate* unmanaged[Cdecl]<SubXactEvent, uint, uint, void*, void>)&DrawAbortedWithin), null);
-    }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static unsafe void DrawAborted(XactEvent xactEvent, void* arg)
-    {
-        if (xactEvent is XactEvent.XACT_EVENT_ABORT or XactEvent.XACT_EVENT_PARALLEL_ABORT && s_fastSlot is not null)
-        {
-            s_drawingFast = false;
-            Volatile.Write(ref *s_fastSlot, 0);
-        }
-    }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static unsafe void DrawAbortedWithin(SubXactEvent subxactEvent, uint subxact, uint parent, void* arg)
-    {
-        if (subxactEvent == SubXactEvent.SUBXACT_EVENT_ABORT_SUB && s_fastSlot is not null)
-        {
-            s_drawingFast = false;
-            Volatile.Write(ref *s_fastSlot, 0);
-        }
-    }
-
     // Whether each table has the guard's triggers, which only tables numbered by a managed sequence have, and a trigger
     // that takes arguments, which may name a sequence it draws from, as of the versions of the shared and this backend's
     // counters it was looked up at.
@@ -629,6 +590,10 @@ internal static partial class SequenceRangeGuard
     // statements drawing from it from their first check on, until they end: by the depth of the statements starting as
     // each was counted, and the statement it is, once its plan has started.
     private static readonly List<(int Depth, nint Statement, uint Subxact, uint Seqoid)> s_ungatedDrawers = [];
+
+    // How often s_drawingUngated, s_drewWithin, s_drawAgainWithin, s_ungatedDrawers or s_uncountedDrawers lost an
+    // entry or had one changed, which a statement within another, found ready before, is ready no more after.
+    private static long s_withinChanges;
 
     // The source plan nodes of the upserts and merges that hold gates, with the functions that produce their rows and
     // the sequences their rows draw from, which the guard checks before each row, and those sequences by the statement,
@@ -1714,6 +1679,7 @@ internal static partial class SequenceRangeGuard
         // A SELECT of values alone, as SELECT 1, reads only its one node's targets.
         UnfollowedCalls = false;
         s_returning = false;
+        NoteWay(WalkedPlan);
         Plan* top = planned->planTree;
         if (top is not null && top->type == NodeTag.T_Result && planned->subplans is null && top->lefttree is null && top->qual is null &&
             top->initPlan is null && ((Result*)top)->resconstantqual is null && planned->commandType == CmdType.CMD_SELECT)
@@ -4256,6 +4222,7 @@ internal static partial class SequenceRangeGuard
         s_hiddenTriggers = (nint)table->trigdesc;
         s_hiddenGone = false;
         table->trigdesc = null;
+        NoteWay(HidTriggers);
         return true;
     }
 
@@ -5011,6 +4978,7 @@ internal static partial class SequenceRangeGuard
         {
             if (s_ungatedDrawers[i] is { Statement: 0 } drawer && drawer.Depth == s_starting.Count)
             {
+                s_withinChanges++;
                 s_ungatedDrawers[i] = drawer with { Statement = queryDesc };
             }
         }
@@ -5019,6 +4987,7 @@ internal static partial class SequenceRangeGuard
         {
             if (s_uncountedDrawers[i] is { Statement: 0 } uncounted && uncounted.Depth == s_starting.Count)
             {
+                s_withinChanges++;
                 s_uncountedDrawers[i] = uncounted with { Statement = queryDesc };
             }
         }
@@ -5031,6 +5000,7 @@ internal static partial class SequenceRangeGuard
     // first.
     private static void EndDrawing(nint queryDesc)
     {
+        s_withinChanges++;
         _ = s_uncountedDrawers.RemoveAll(uncounted => uncounted.Statement == queryDesc);
         for (int i = s_ungatedDrawers.Count - 1; i >= 0; i--)
         {
@@ -5045,6 +5015,7 @@ internal static partial class SequenceRangeGuard
                     _ = PgAtomic.Add(SequenceRanges.PromisedDraws, -promised);
                 }
 
+                s_withinChanges++;
                 s_ungatedDrawers.RemoveAt(i);
                 _ = s_shareRuns.Remove(seqoid);
                 if (s_drawingUngated.ContainsKey(seqoid))
@@ -5124,6 +5095,7 @@ internal static partial class SequenceRangeGuard
             s_ungatedDrawers.Add((depth, statement, subxact, seqoid));
         }
 
+        s_withinChanges++;
         s_uncountedDrawers.Clear();
     }
 
@@ -5192,6 +5164,7 @@ internal static partial class SequenceRangeGuard
             CountDrawer(drawer.Seqoid, -1);
         }
 
+        s_withinChanges++;
         s_ungatedDrawers.Clear();
     }
 
@@ -5564,7 +5537,7 @@ internal static partial class SequenceRangeGuard
         bracket->CheckedAt = -1;
         bracket->CheckingAt = -1;
         bracket->Compiled = true;
-        bracket->Unchecks = UncheckedDraw(state, own, seqoid, false, out bracket->Unchecked);
+        bracket->Unchecks = UncheckedDraw(state, own, seqoid, false, null, out bracket->Unchecked);
         bracket->Unchecked.opcode = (long)ExprEvalOp.EEOP_NEXTVALUEEXPR;
         ExprEvalStep* steps = state->steps;
         const int Added = CompiledBracketSteps - 1;
@@ -6751,7 +6724,8 @@ internal static partial class SequenceRangeGuard
 
     // Puts a bracket's two steps around the draw at a step of an expression, which has room for them, and leaves
     // the draw in the form that goes through the guard.
-    private static unsafe nint PutBracket(ExprState* state, int index, uint seqoid, ExprEvalStep own, ExprEvalStep guarded, bool jumps, bool constant = false)
+    private static unsafe nint PutBracket(ExprState* state, int index, uint seqoid, ExprEvalStep own, ExprEvalStep guarded, bool jumps, bool constant = false,
+        ExprEvalOp? kind = null)
     {
         WorfDrawBracket* bracket = s_freeBrackets.Count > 0 ? (WorfDrawBracket*)s_freeBrackets.Pop() : (WorfDrawBracket*)NativeMemory.Alloc((nuint)sizeof(WorfDrawBracket));
         *bracket = default;
@@ -6761,7 +6735,7 @@ internal static partial class SequenceRangeGuard
         bracket->Guarded = guarded;
         bracket->CheckedAt = -1;
         bracket->CheckingAt = -1;
-        bracket->Unchecks = UncheckedDraw(state, own, seqoid, constant, out bracket->Unchecked);
+        bracket->Unchecks = UncheckedDraw(state, own, seqoid, constant, kind, out bracket->Unchecked);
 
         ExprEvalStep* steps = state->steps;
         Buffer.MemoryCopy(&steps[index + 1], &steps[index + 3], (long)(state->steps_alloc - index - 3) * sizeof(ExprEvalStep),
@@ -6789,7 +6763,7 @@ internal static partial class SequenceRangeGuard
     // Gives the form of a draw's own step that checks no privilege, the step PostgreSQL draws an identity column's
     // value with, which draws as nextval does: for a default's call of nextval that names its sequence with a
     // constant, in a step that counts no calls, where the server gives the address of its GetUserId.
-    private static unsafe bool UncheckedDraw(ExprState* state, ExprEvalStep own, uint seqoid, bool constant, out ExprEvalStep without)
+    private static unsafe bool UncheckedDraw(ExprState* state, ExprEvalStep own, uint seqoid, bool constant, ExprEvalOp? known, out ExprEvalStep without)
     {
         without = default;
         if (s_uncheckedCode == 0 || s_currentUser is null || s_nextval == 0 || (nint)own.d.func.fn_addr.DangerousGetAddress() != s_nextval)
@@ -6797,7 +6771,7 @@ internal static partial class SequenceRangeGuard
             return false;
         }
 
-        ExprEvalOp kind = StepKind(state, &own);
+        ExprEvalOp kind = known ?? StepKind(state, &own);
 #if ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17
         bool calls = kind is ExprEvalOp.EEOP_FUNCEXPR or ExprEvalOp.EEOP_FUNCEXPR_STRICT;
 #else
@@ -6828,10 +6802,11 @@ internal static partial class SequenceRangeGuard
         return true;
     }
 
-    // Whether the bracket of a sequence's draw at a step of an expression's state, where the brackets of the draws
-    // before it moved it, found that no step writes the sequence its draw's call names, so that the call's form that
-    // checks no privilege serves: its call names a constant, as a kept shape that names its sequence by a regclass
-    // constant does, and the same text does again.
+    // Whether the call of nextval a bracket of a sequence's draw stands before, at a step of an expression's state
+    // where the brackets of the draws before it moved it, names its sequence with a constant, which no step of the
+    // expression writes, so that the call's form that checks no privilege serves the statement each time it goes by
+    // what the guard kept, without a look at the steps: a kept shape names the sequence by a regclass constant, and
+    // the same plan or text does again.
     private static unsafe bool ConstantlyNamed(nint state, int index, uint seqoid)
     {
         ExprState* expression = (ExprState*)state;
@@ -6841,10 +6816,30 @@ internal static partial class SequenceRangeGuard
         }
 
         ExprEvalStep* step = &expression->steps[index];
-        return step->opcode == s_callbackCode &&
-            (nint)step->d.cparam.paramfunc.DangerousGetAddress() == (nint)(delegate* unmanaged[Cdecl]<ExprState*, ExprEvalStep*, ExprContext*, void>)&DrawStep &&
-            step->d.cparam.paramarg is not null && ((WorfDrawBracket*)step->d.cparam.paramarg)->Seqoid == seqoid &&
-            ((WorfDrawBracket*)step->d.cparam.paramarg)->Unchecks && !((WorfDrawBracket*)step->d.cparam.paramarg)->Compiled;
+        if (step->opcode != s_callbackCode ||
+            (nint)step->d.cparam.paramfunc.DangerousGetAddress() != (nint)(delegate* unmanaged[Cdecl]<ExprState*, ExprEvalStep*, ExprContext*, void>)&DrawStep ||
+            step->d.cparam.paramarg is null || ((WorfDrawBracket*)step->d.cparam.paramarg)->Seqoid != seqoid ||
+            ((WorfDrawBracket*)step->d.cparam.paramarg)->Compiled)
+        {
+            return false;
+        }
+
+        ExprEvalStep own = ((WorfDrawBracket*)step->d.cparam.paramarg)->Own;
+        if ((nint)own.d.func.fn_addr.DangerousGetAddress() != s_nextval || own.d.func.nargs != 1 || own.d.func.fcinfo_data is null)
+        {
+            return false;
+        }
+
+        NullableDatum* named = (NullableDatum*)((byte*)own.d.func.fcinfo_data + sizeof(FunctionCallInfoBaseData));
+        for (int i = 0; i < expression->steps_len; i++)
+        {
+            if (expression->steps[i].resvalue == &named->value)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     // The form a bracketed draw that may go on at once takes. PostgreSQL's own call checks each time that the user
@@ -7135,6 +7130,16 @@ internal static partial class SequenceRangeGuard
         s_lastByShape = kept ?? last;
         return kept;
     }
+
+    /// <summary>
+    /// Gets whether the guard kept an entry for a statement's plan that goes as the plan's memory does, which the
+    /// statement then goes by unless something changed since.
+    /// </summary>
+    /// <param name="queryDesc">The statement.</param>
+    /// <returns>Whether it did.</returns>
+    internal static unsafe bool KeptPlan(QueryDesc* queryDesc)
+        => s_settled.Count != 0 && queryDesc->plannedstmt is not null && s_settled.TryGetValue((nint)queryDesc->plannedstmt, out WorfSettledInsert? kept) &&
+            kept.Bound && kept.Tree == (nint)queryDesc->plannedstmt->planTree;
 
     // What the last statement found by its shape went by, which the next is set against first.
     private static WorfSettledInsert? s_lastByShape;
@@ -7576,6 +7581,7 @@ internal static partial class SequenceRangeGuard
         (nint Start, int Length, long Hash) text = default;
         bool textRead = false;
         bool samePlan = false;
+        string found = FoundByPlan;
         if (s_settled.TryGetValue((nint)planned, out WorfSettledInsert? kept) && kept.Tree == (nint)planned->planTree &&
             kept.Text == ((nint)queryDesc->sourceText, planned->stmt_location, planned->stmt_len) && kept.Bound)
         {
@@ -7630,6 +7636,7 @@ internal static partial class SequenceRangeGuard
             }
 
             s_foundByShape = byShape;
+            found = byShape ? FoundByShape : FoundByText;
         }
 
         if (kept.Stamp != (s_tablesStamp, s_version, s_localVersion) || s_version < 0 || (s_fastSlot is null && kept.Draws.Length > 0) ||
@@ -7647,10 +7654,21 @@ internal static partial class SequenceRangeGuard
         if (!within && kept.ReadyAt == (s_version, s_localVersion))
         {
             s_settledStarting = ((nint)queryDesc, kept);
+            NoteWay(found);
             return true;
         }
 
+        // A statement within another, as a loop's, found its sequences ready within the same run, at the same versions
+        // and with none of the command's sets of drawers and draws having lost an entry since, finds them so again,
+        // without its six lookups and two walks a draw.
         nint run = RunAround();
+        if (within && kept.ReadyWithin == (run, s_version, s_localVersion, s_withinChanges))
+        {
+            s_settledStarting = ((nint)queryDesc, kept);
+            NoteWay(found);
+            return true;
+        }
+
         foreach ((_, uint seqoid, _, _) in kept.Draws)
         {
             if (!s_sequences.ContainsKey(seqoid) || s_moved.Contains(seqoid) || (s_grantors.ContainsKey(seqoid) && !s_confirmedSequences.Contains(seqoid)))
@@ -7689,10 +7707,42 @@ internal static partial class SequenceRangeGuard
         {
             kept.ReadyAt = (s_version, s_localVersion);
         }
+        else
+        {
+            kept.ReadyWithin = (run, s_version, s_localVersion, s_withinChanges);
+        }
 
         s_settledStarting = ((nint)queryDesc, kept);
+        NoteWay(found);
         return true;
     }
+
+    // The notes of which way a statement went, which the cost tests count in a session that logs at DEBUG1: by what the
+    // guard kept of it, found by its plan, its text or its plan's shape; followed in full; with its table's triggers
+    // hidden as it started; or left alone after a walk of its plan.
+    private const string FoundByPlan = "went by what the guard kept of a statement, found by its plan";
+    private const string FoundByText = "went by what the guard kept of a statement, found by its text";
+    private const string FoundByShape = "went by what the guard kept of a statement, found by its plan's shape";
+    private const string FollowedInFull = "followed a statement in full";
+    private const string HidTriggers = "hid a table's triggers as a statement the guard kept started";
+    private const string WalkedPlan = "walked a statement's plan to leave it alone";
+
+    /// <summary>
+    /// Notes which way a statement went, where the server writes messages at DEBUG1.
+    /// </summary>
+    /// <param name="way">The note.</param>
+    internal static void NoteWay(string way)
+    {
+        if (WorfLog.WritesDebug1)
+        {
+            WorfLog.Debug1(way);
+        }
+    }
+
+    /// <summary>
+    /// Notes that a statement the guard follows went by nothing it kept, where the server writes messages at DEBUG1.
+    /// </summary>
+    internal static void NoteFollowedInFull() => NoteWay(FollowedInFull);
 
     /// <summary>
     /// Brackets the draws of a statement that goes by what the guard kept of it, once its plan has started, where
@@ -7721,19 +7771,32 @@ internal static partial class SequenceRangeGuard
         // A statement kept with nothing to bracket, whose calls draw from sequences worf doesn't manage, stands as it is.
         bool stands = kept.Draws.Length == 0 || (works is not null && ReadStepCodes() && (works->flags & InterpreterInitialized) != 0 &&
             (nint)works->evalfunc_private == s_interpreter && works->steps_len + (2 * kept.Draws.Length) <= works->steps_alloc);
-        foreach ((int step, uint seqoid, bool identity, _) in kept.Draws)
+        // Each draw's step is told by its kind, which the first draw's bracket, the only one of most statements, reads
+        // again for its form that checks no privilege rather than ask once more.
+        ExprEvalOp firstKind = default;
+        for (int i = 0; stands && i < kept.Draws.Length; i++)
         {
-            stands = stands && step < works->steps_len && (identity
-                ? StepKind(works, &works->steps[step]) == ExprEvalOp.EEOP_NEXTVALUEEXPR && works->steps[step].d.nextvalueexpr.seqid == seqoid
-                : CallsNextval(works, &works->steps[step])) && (!identity || ReadDraw());
+            (int step, uint seqoid, bool identity, _) = kept.Draws[i];
+            if (step >= works->steps_len)
+            {
+                stands = false;
+                break;
+            }
+
+            ExprEvalStep* at = &works->steps[step];
+            bool calls = !identity && (nint)at->d.func.fn_addr.DangerousGetAddress() == s_nextval && at->d.func.nargs == 1;
+            ExprEvalOp kind = identity || calls ? StepKind(works, at) : default;
+            firstKind = i == 0 ? kind : firstKind;
+            stands = identity
+                ? kind == ExprEvalOp.EEOP_NEXTVALUEEXPR && at->d.nextvalueexpr.seqid == seqoid && ReadDraw()
+                : calls && (s_findingAlone || CallsFunction(kind));
         }
 
-        // A statement on its own leaves nothing in shared memory but a draw under way, which the backend's abort
-        // callbacks let go, so it takes none of the guard's: what it noted is forgotten as the next statement starts,
-        // or, where it forgets itself as its executor state goes, which it does after a failure too, then. One with
-        // nothing to bracket has no draw under way.
+        // A statement on its own leaves nothing in shared memory but a draw under way, which it lets go as it forgets
+        // itself as its executor state goes, which it does after a failure too, so it takes none of the guard's
+        // callbacks: what it noted is forgotten as the next statement starts, or then.
         bool within = Within();
-        bool registered = within || (!s_abortCallbacksOn && kept.Draws.Length > 0);
+        bool registered = within;
         if (registered)
         {
             RegisterEnd();
@@ -7754,8 +7817,9 @@ internal static partial class SequenceRangeGuard
                 s_brackets[queryDesc] = made;
             }
 
-            foreach ((int step, uint seqoid, bool identity, bool constant) in kept.Draws)
+            for (int i = 0; i < kept.Draws.Length; i++)
             {
+                (int step, uint seqoid, bool identity, bool constant) = kept.Draws[i];
                 ExprEvalStep own = works->steps[step];
                 ExprEvalStep guarded = own;
                 if (identity)
@@ -7767,7 +7831,7 @@ internal static partial class SequenceRangeGuard
                     guarded.d.func.fn_addr = new PGFunction((void*)s_guardedNextval);
                 }
 
-                nint bracket = PutBracket(works, step, seqoid, own, guarded, kept.Jumps, constant);
+                nint bracket = PutBracket(works, step, seqoid, own, guarded, kept.Jumps, constant, identity || i != 0 ? null : firstKind);
                 made.Add(bracket);
                 ((WorfDrawBracket*)bracket)->Form = OwnForm;
                 works->steps[step + 1] = own;
@@ -7797,6 +7861,14 @@ internal static partial class SequenceRangeGuard
 
         SettleGuards(query, kept.Verifies == 0, kept.Verifies);
         bool forgets = ForgetsAtEnd(query);
+
+        // One that can't forget itself as its memory goes lets its draw under way go as its transaction ends.
+        if (!registered && !forgets && kept.Draws.Length > 0)
+        {
+            RegisterEnd();
+            registered = true;
+        }
+
         if (!registered && !forgets)
         {
             NoteLocalState();
@@ -7953,6 +8025,8 @@ internal static partial class SequenceRangeGuard
             return;
         }
 
+        // A draw under way that fails before the step after it runs is let go as the transaction or subtransaction ends.
+        RegisterEnd();
         draws.Sort(static (one, other) => other.Step.CompareTo(one.Step));
         foreach ((nint step, uint seqoid, ExprEvalStep own) in draws)
         {
@@ -8604,10 +8678,14 @@ internal static partial class SequenceRangeGuard
                 // The count is the backend's own, which a backend before it in its place may have left set as it failed.
                 long number = ((nint)NativeGlobals.MyProc - (nint)NativeGlobals.ProcGlobal->allProcs) / sizeof(PGPROC);
                 s_fastSlot = number >= 0 && number < WorfFastDraws.Slots ? Shared() + ((number + 1) * WorfFastDraws.SlotLongs) : null;
+                // A draw a bracket counted under way that fails before the step after it runs is under way no more as
+                // its statement's memory goes, after a failure too, which ForgetsAtEnd's callback sees, or as its
+                // transaction or subtransaction ends, which RegisterEnd's callbacks see for any other statement that
+                // brackets its draws: callbacks of the backend's own, taken on once, called into worf at every
+                // transaction's events after its first draw, 244 instructions a SELECT 1 (3703).
                 if (s_fastSlot is not null)
                 {
                     Volatile.Write(ref *s_fastSlot, 0);
-                    TakeOnAbortCallbacks();
                     s_plainMarks = RunsBarriers() && Membarrier(RegisterForBarriers) == 0;
                 }
 
@@ -9619,6 +9697,7 @@ internal static partial class SequenceRangeGuard
         foreach ((int, nint, uint, uint Seqoid) drawer in s_ungatedDrawers.Where(drawer => drawer.Subxact >= subxact).ToList())
         {
             CountDrawer(drawer.Seqoid, -1);
+            s_withinChanges++;
             _ = s_ungatedDrawers.Remove(drawer);
         }
     }
@@ -9628,6 +9707,7 @@ internal static partial class SequenceRangeGuard
         s_endRegistered = false;
         s_subtransactionsRegistered = false;
         s_localTransaction = 0;
+        s_withinChanges++;
         s_uncountedDrawers.Clear();
         s_routing.Clear();
         s_routedMarked.Clear();
@@ -9753,6 +9833,7 @@ internal static partial class SequenceRangeGuard
 
         s_shareRuns.Clear();
         s_allowanceEpoch++;
+        s_withinChanges++;
         s_drawingUngated.Clear();
         s_sharesTaken.Clear();
         s_unnamedMarks.Clear();
@@ -10162,6 +10243,7 @@ internal static partial class SequenceRangeGuard
             return;
         }
 
+        s_withinChanges++;
         s_drewWithin.Clear();
         s_drawAgainWithin.Clear();
 
@@ -10457,6 +10539,7 @@ internal static partial class SequenceRangeGuard
         // A command that failed left what its statements drew from noted.
         if (change > 0 && s_commandDepth == 0)
         {
+            s_withinChanges++;
             s_drewWithin.Clear();
             s_drawAgainWithin.Clear();
         }
@@ -10504,6 +10587,7 @@ internal static partial class SequenceRangeGuard
     {
         if (!Within())
         {
+            s_withinChanges++;
             s_drewWithin.Clear();
             s_drawAgainWithin.Clear();
             return;

@@ -1,7 +1,8 @@
 // Reads the traces profile.cs writes: for each, the CPU samples of the measured session's process, by module and by
 // function, as microseconds a statement, or a row of a COPY, set against the session's batches' time untraced and
-// traced, and for each form what the sides over a sequence in worf's database spent beyond the side in the database
-// without worf. A trace whose processor time a statement is more than 5% off its untraced batches' time is marked, as
+// traced, and for each form, each side's sessions averaged, what the sides over a sequence in worf's database spent
+// beyond the side in the database without worf, and the managed sequence's beyond the plain one's, by module and by
+// function. A trace whose processor time a statement is more than 5% off its untraced batches' time is marked, as
 // the trace then measures work of its own too. worf's symbols come from the publication's PDB, PostgreSQL's from the
 // directories given, as a build from source writes them, and Windows' from Microsoft's symbol server. Where a frame of
 // PostgreSQL's has no symbol, it is told by the innermost function of worf's that called into it.
@@ -106,23 +107,39 @@ foreach (string etl in Directory.EnumerateFiles(traces, "*.etl").Order(StringCom
     }
 }
 
-foreach (string form in read.Keys.Select(name => name[..name.IndexOf('-', StringComparison.Ordinal)]).Distinct())
+// Each side's sessions are averaged, as a side runs in several, the session's number after its name.
+Dictionary<string, (Dictionary<string, double> Modules, Dictionary<string, double> Functions, double Total)> sides = [];
+foreach (IGrouping<string, string> group in read.Keys.GroupBy(name => char.IsAsciiDigit(name[^1]) ? name[..name.LastIndexOf('-')] : name))
 {
-    if (!read.TryGetValue($"{form}-bare", out (Dictionary<string, double> Modules, Dictionary<string, double> Functions, double Total) bare))
-    {
-        continue;
-    }
+    int count = group.Count();
+    Dictionary<string, double> Average(Func<(Dictionary<string, double> Modules, Dictionary<string, double> Functions, double Total), Dictionary<string, double>> part)
+        => group.SelectMany(name => part(read[name])).GroupBy(pair => pair.Key).ToDictionary(pair => pair.Key, pair => pair.Sum(one => one.Value) / count);
+    sides[group.Key] = (Average(one => one.Modules), Average(one => one.Functions), group.Sum(name => read[name].Total) / count);
+    Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+        $"{group.Key}: {sides[group.Key].Total:F3} us over {count} sessions, each {string.Join(", ", group.Select(name => read[name].Total.ToString("F3", CultureInfo.InvariantCulture)))}"));
+}
 
-    foreach (string side in new[] { "managed", "plain" })
+foreach (string form in sides.Keys.Select(name => name[..name.IndexOf('-', StringComparison.Ordinal)]).Distinct())
+{
+    foreach ((string side, string against) in new[] { ("managed", "bare"), ("plain", "bare"), ("managed", "plain") })
     {
-        if (!read.TryGetValue($"{form}-{side}", out (Dictionary<string, double> Modules, Dictionary<string, double> Functions, double Total) measured))
+        if (!sides.TryGetValue($"{form}-{side}", out (Dictionary<string, double> Modules, Dictionary<string, double> Functions, double Total) measured) ||
+            !sides.TryGetValue($"{form}-{against}", out (Dictionary<string, double> Modules, Dictionary<string, double> Functions, double Total) other))
         {
             continue;
         }
 
-        Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{form}, {side} beyond bare: {measured.Total - bare.Total:F3} us a {(form == "copy" ? "row" : "statement")}"));
-        foreach ((string key, double spent) in measured.Functions.Keys.Union(bare.Functions.Keys)
-            .Select(key => (key, measured.Functions.GetValueOrDefault(key) - bare.Functions.GetValueOrDefault(key)))
+        Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+            $"{form}, {side} beyond {against}: {measured.Total - other.Total:F3} us a {(form == "copy" ? "row" : "statement")}"));
+        foreach ((string module, double spent) in measured.Modules.Keys.Union(other.Modules.Keys)
+            .Select(key => (key, measured.Modules.GetValueOrDefault(key) - other.Modules.GetValueOrDefault(key)))
+            .Where(pair => Math.Abs(pair.Item2) >= 0.05).OrderByDescending(pair => pair.Item2))
+        {
+            Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"  {spent,8:F3} {module} (module)"));
+        }
+
+        foreach ((string key, double spent) in measured.Functions.Keys.Union(other.Functions.Keys)
+            .Select(key => (key, measured.Functions.GetValueOrDefault(key) - other.Functions.GetValueOrDefault(key)))
             .OrderByDescending(pair => pair.Item2).Take(top))
         {
             Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"  {spent,8:F3} {key}"));

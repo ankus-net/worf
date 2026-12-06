@@ -1276,7 +1276,9 @@ internal static unsafe partial class Executor
             return;
         }
 
-        if (!SequenceRangeGuard.FollowsAny && SequenceRangeGuard.Unfollowed(queryDesc, eflags))
+        // A plan the guard kept an entry for, as a loop's statement's after its first runs, goes to the guard without
+        // the walk that would follow it anyway.
+        if (!SequenceRangeGuard.FollowsAny && !SequenceRangeGuard.KeptPlan(queryDesc) && SequenceRangeGuard.Unfollowed(queryDesc, eflags))
         {
             StartUnfollowed(queryDesc, eflags);
             return;
@@ -1381,6 +1383,7 @@ internal static unsafe partial class Executor
         }
         else
         {
+            SequenceRangeGuard.NoteFollowedInFull();
             PutRunHooksBack(RunOut | FinishOut | EndOut);
             SequenceRangeGuard.StartStatement(queryDesc, written);
 

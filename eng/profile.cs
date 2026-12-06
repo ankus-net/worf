@@ -1,9 +1,11 @@
 // Times and profiles, with Windows Performance Recorder, the statements the cost tests compare: a new-text SELECT
 // nextval and a one-row INSERT of a new number, each over a managed sequence and a plain one in worf's database and over
 // a plain one in a database without worf, sent as the tests send them, a batch of statements each followed by a Sync,
-// and a COPY of 100,000 rows into a table whose identity column's sequence is managed, or plain. Each side runs in a
-// session of its own, after one statement that settles glibc's malloc thresholds where there are any and two batches
-// that warm it up. Each side's batches run untraced, then traced as often again, WPR sampling every processor every
+// and a COPY of 100,000 rows into a table whose identity column's sequence is managed, or plain. Each side runs in three
+// sessions of its own, in turns, the sides' order reversed each turn, as one session's kernel time and caches differ
+// from another's by more than worf's work does on Windows, each after one statement that settles glibc's malloc
+// thresholds where there are any and two batches that warm it up. Each session's batches run untraced, then traced as
+// often again, WPR sampling every processor every
 // millisecond, its default, with stacks on the samples alone, as sampled.wprp has it: the CPU profile's stack walks on
 // every context switch and ready thread queued work into the sessions that their untraced batches don't do. Each trace
 // is written beside a file with the session's process ID, the statements or rows it ran, and the untraced and traced
@@ -60,57 +62,61 @@ Directory.CreateDirectory(output);
 ];
 (string Name, string Database, string Sequence)[] sides = [("managed", "w", "s1"), ("plain", "w", "plain_s"), ("bare", "bare", "plain_s")];
 long next = 1_000_000;
+const int Sessions = 3;
 foreach ((string form, string statement) in forms)
 {
     bool copying = form == "copy";
-    int rounds = copying ? copies : batches;
+    int rounds = (copying ? copies : batches) / Sessions;
     int perRound = copying ? PerCopy : PerBatch;
-    foreach ((string side, string database, string sequence) in sides)
+    for (int turn = 0; turn < Sessions; turn++)
     {
-        await using NpgsqlConnection session = new($"Host={host};Port={port};Username=postgres;Database={database};Pooling=false");
-        await session.OpenAsync();
-        await using (NpgsqlCommand settle = new("SELECT pg_catalog.length(pg_catalog.repeat('x', 30000000))", session))
+        foreach ((string side, string database, string sequence) in turn % 2 == 0 ? sides : [.. sides.Reverse()])
         {
-            _ = await settle.ExecuteScalarAsync();
-        }
+            await using NpgsqlConnection session = new($"Host={host};Port={port};Username=postgres;Database={database};Pooling=false");
+            await session.OpenAsync();
+            await using (NpgsqlCommand settle = new("SELECT pg_catalog.length(pg_catalog.repeat('x', 30000000))", session))
+            {
+                _ = await settle.ExecuteScalarAsync();
+            }
 
-        string sql = statement.Replace("{0}", sequence, StringComparison.Ordinal);
-        for (int i = 0; i < 2; i++)
-        {
-            _ = copying ? await CopyAsync(session, sql) : await BatchAsync(session, sql);
-        }
+            string sql = statement.Replace("{0}", sequence, StringComparison.Ordinal);
+            for (int i = 0; i < 2; i++)
+            {
+                _ = copying ? await CopyAsync(session, sql) : await BatchAsync(session, sql);
+            }
 
-        double untraced = 0;
-        for (int i = 0; i < rounds; i++)
-        {
-            untraced += copying ? await CopyAsync(session, sql) : await BatchAsync(session, sql);
-        }
+            double untraced = 0;
+            for (int i = 0; i < rounds; i++)
+            {
+                untraced += copying ? await CopyAsync(session, sql) : await BatchAsync(session, sql);
+            }
 
-        string name = Path.Join(output, $"{form}-{side}");
-        bool tracing = OperatingSystem.IsWindows();
-        if (tracing && Run("wpr", $"-start \"{profile}\" -filemode") != 0)
-        {
-            Console.Error.WriteLine("wpr couldn't start, as without an elevated session");
-            return 1;
-        }
+            string name = Path.Join(output, string.Create(CultureInfo.InvariantCulture, $"{form}-{side}-{turn}"));
+            bool tracing = OperatingSystem.IsWindows();
+            if (tracing && Run("wpr", $"-start \"{profile}\" -filemode") != 0)
+            {
+                Console.Error.WriteLine("wpr couldn't start, as without an elevated session");
+                return 1;
+            }
 
-        double traced = 0;
-        for (int i = 0; i < rounds; i++)
-        {
-            traced += copying ? await CopyAsync(session, sql) : await BatchAsync(session, sql);
-        }
+            double traced = 0;
+            for (int i = 0; i < rounds; i++)
+            {
+                traced += copying ? await CopyAsync(session, sql) : await BatchAsync(session, sql);
+            }
 
-        if (tracing)
-        {
-            _ = Run("wpr", $"-stop \"{name}.etl\"");
-        }
+            if (tracing)
+            {
+                _ = Run("wpr", $"-stop \"{name}.etl\"");
+            }
 
-        long ran = (long)rounds * perRound;
-        double untracedEach = untraced * 1000 / ran;
-        double tracedEach = traced * 1000 / ran;
-        await File.WriteAllTextAsync($"{name}.txt", string.Create(CultureInfo.InvariantCulture, $"{session.ProcessID} {ran} {untracedEach:F4} {tracedEach:F4}"));
-        Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"{form} {side}: {untracedEach:F3} us a {(copying ? "row" : "statement")} untraced, {tracedEach:F3} traced, over {ran} each; traced as {name}.etl, session {session.ProcessID}"));
+            long ran = (long)rounds * perRound;
+            double untracedEach = untraced * 1000 / ran;
+            double tracedEach = traced * 1000 / ran;
+            await File.WriteAllTextAsync($"{name}.txt", string.Create(CultureInfo.InvariantCulture, $"{session.ProcessID} {ran} {untracedEach:F4} {tracedEach:F4}"));
+            Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"{form} {side}: {untracedEach:F3} us a {(copying ? "row" : "statement")} untraced, {tracedEach:F3} traced, over {ran} each; traced as {name}.etl, session {session.ProcessID}"));
+        }
     }
 }
 
