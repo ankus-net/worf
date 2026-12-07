@@ -153,6 +153,11 @@ jobs:
           path: ${{ env.WORF_TEST_CREATE_SUBSCRIBER }}
           key: ${{ steps.tool.outputs.cache-primary-key }}
 
+      # valgrind counts the instructions of a statement in a session that drew first, which time can't tell apart.
+      - name: Install valgrind
+        if: runner.os == 'Linux' && github.event_name != 'schedule' && inputs.nightly != true
+        run: sudo apt-get install -y --no-install-recommends valgrind || { sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind; }
+
       # The regression suite runs in the background of the multi-server tests' step. Run beside them while pgbench wrote
       # as fast as it could, pglogical's timing-sensitive regression tests failed; with pgbench's rate bounded they pass.
       # The multi-server tests' data goes on D: on Windows rather than C:, which pgbench's commits keep so busy that a

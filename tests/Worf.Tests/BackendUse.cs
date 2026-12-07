@@ -56,6 +56,66 @@ internal readonly partial record struct BackendUse(long Cpu, long Kernel, long F
     private static partial bool QueryProcessCycleTime(nint process, out ulong cycles);
 
     /// <summary>
+    /// Reads the processor cycles each of a process's threads has run so far, on Windows, as QueryThreadCycleTime gives
+    /// them, with each thread's place among them by when it started, the process's own first: a backend there runs
+    /// PostgreSQL's signal thread, and the .NET runtime threads of its own, beside the session's. Elsewhere none.
+    /// </summary>
+    /// <param name="pid">The process.</param>
+    /// <returns>Each thread's place and cycles, by its ID.</returns>
+    public static Dictionary<int, (int Place, long Cycles)> ReadThreads(int pid)
+    {
+        Dictionary<int, (int Place, long Cycles)> threads = [];
+        if (!OperatingSystem.IsWindows())
+        {
+            return threads;
+        }
+
+        const uint QueryLimitedInformation = 0x0800;
+        using Process server = Process.GetProcessById(pid);
+        List<(int Id, DateTime Started)> started = [];
+        foreach (ProcessThread thread in server.Threads)
+        {
+            using (thread)
+            {
+                try
+                {
+                    started.Add((thread.Id, thread.StartTime));
+                }
+                catch (InvalidOperationException)
+                {
+                    // The thread ended as it was read.
+                }
+            }
+        }
+
+        int place = 0;
+        foreach ((int id, _) in started.OrderBy(thread => thread.Started).ThenBy(thread => thread.Id))
+        {
+            nint handle = OpenThread(QueryLimitedInformation, false, (uint)id);
+            if (handle != 0)
+            {
+                threads[id] = (place, QueryThreadCycleTime(handle, out ulong cycles) ? (long)cycles : 0);
+                _ = CloseHandle(handle);
+            }
+
+            place++;
+        }
+
+        return threads;
+    }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial nint OpenThread(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint threadId);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool QueryThreadCycleTime(nint thread, out ulong cycles);
+
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CloseHandle(nint handle);
+
+    /// <summary>
     /// Gives what a process used between two reads.
     /// </summary>
     /// <param name="after">The later read.</param>

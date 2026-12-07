@@ -4774,10 +4774,12 @@ public sealed partial class SequenceRangeTests
     /// inserts into a table whose default draws from a managed sequence, at least 990 do, and the guard follows at
     /// most 10 in full, PostgreSQL's custom plans and the generic plan's first run. Each iteration read the statement's
     /// text and walked its plan to tell it from another in its place, which cost a managed draw in a loop 1,100
-    /// instructions more an iteration (round 49's loops).
+    /// instructions more an iteration (round 49's loops). It runs on every version, as clang merged the interpreter
+    /// labels that kept the loop's generic plan from being kept in the macOS builds of some versions alone.
     /// </summary>
     /// <returns>The test.</returns>
     [TestMethod]
+    [TestCategory("EveryVersion")]
     public async Task StatementsInALoopFindWhatTheGuardKeptByTheirPlan()
     {
         CancellationToken token = TestContext.CancellationToken;
@@ -6641,6 +6643,155 @@ public sealed partial class SequenceRangeTests
     ];
 
     /// <summary>
+    /// A SELECT 1 in a session that drew from a managed sequence first runs as many instructions as one in a session that
+    /// didn't (3703): after its first draw a session kept the guard's abort callbacks registered for good, and every
+    /// transaction after it called into worf at its end, twice, 244 instructions a SELECT 1 on a server without
+    /// assertions, which time can't tell from a SELECT 1's 47,000. The node's server runs under callgrind for it, which
+    /// counts each backend's instructions as it exits: sessions that send 100 and 400 SELECT 1s, each its own
+    /// transaction, after a draw or none, and what 300 more cost, a statement's, is set side by side. Statistics aren't
+    /// counted, so that a flush of them, which comes as time passes, doesn't land in one session's count alone. Linux
+    /// alone, where valgrind runs, which CI installs.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux)]
+    public async Task SelectsAfterADrawRunTheInstructionsTheyRunWithout()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using TestNode nodeA = await StartNodeAsync("node_a", token, "track_counts = off");
+        _ = await nodeA.SafePsqlAsync(Database, """
+            CREATE SEQUENCE s1; CREATE SEQUENCE plain_s;
+            SELECT worf.enable_sequence_range('s1', participants := '{}', range_size := 100000);
+            """, token);
+        Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT state = 'active' FROM worf.sequence_ranges WHERE sequence = 's1'::regclass", token),
+            "node_a drawing from a block of s1");
+        string? valgrind = Environment.GetEnvironmentVariable("PATH")?.Split(Path.PathSeparator)
+            .Select(directory => Path.Join(directory, "valgrind")).FirstOrDefault(File.Exists);
+        Assert.IsNotNull(valgrind, "valgrind, which counts the instructions");
+
+        using TemporaryDirectory counts = new($"worf-callgrind-{Guid.NewGuid():N}");
+        string wrapper = Path.Join(counts.FullName, "postgres");
+        await File.WriteAllTextAsync(wrapper, $"""
+            #!/bin/sh
+            exec {valgrind} --tool=callgrind --trace-children=yes --vgdb=no --callgrind-out-file={counts.FullName}/cg.%p {nodeA.ProgramPathOf("postgres")} "$@"
+
+            """, token);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(wrapper, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        await nodeA.StopAsync("fast", token);
+        await nodeA.StartServerAsync(token, postgres: wrapper);
+        try
+        {
+            Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT state = 'active' FROM worf.sequence_ranges WHERE sequence = 's1'::regclass", token),
+                "node_a drawing from a block of s1 under callgrind");
+
+            // Each session's instructions, and those of them worf.so ran, as callgrind writes them out as its backend
+            // exits: each function's own cost line after the object it's in, which a call's inclusive cost, the line
+            // after its calls= line, isn't.
+            static (long Total, long Worf) Read(string file)
+            {
+                Dictionary<string, string> objects = [];
+                string current = "";
+                long total = 0;
+                long worf = 0;
+                bool call = false;
+                foreach (string line in File.ReadLines(file))
+                {
+                    // An object's name follows its number where the number first comes, as a called object's may.
+                    bool own = line.StartsWith("ob=", StringComparison.Ordinal);
+                    if (own || line.StartsWith("cob=", StringComparison.Ordinal))
+                    {
+                        int open = line.IndexOf('=', StringComparison.Ordinal) + 1;
+                        int close = line.IndexOf(')', StringComparison.Ordinal);
+                        string id = close > 0 ? line[open..(close + 1)] : line[open..];
+                        if (close > 0 && line.Length > close + 2)
+                        {
+                            objects[id] = line[(close + 2)..];
+                        }
+
+                        current = own ? objects.GetValueOrDefault(id, id) : current;
+                    }
+                    else if (line.StartsWith("calls=", StringComparison.Ordinal))
+                    {
+                        call = true;
+                    }
+                    else if (line.Length > 0 && (char.IsAsciiDigit(line[0]) || line[0] is '+' or '-' or '*'))
+                    {
+                        if (call)
+                        {
+                            call = false;
+                            continue;
+                        }
+
+                        long cost = long.Parse(line.AsSpan(line.LastIndexOf(' ') + 1), CultureInfo.InvariantCulture);
+                        total += cost;
+                        worf += current.EndsWith("/worf.so", StringComparison.Ordinal) ? cost : 0;
+                    }
+                }
+
+                return (total, worf);
+            }
+
+            async Task<(long Total, long Worf)> CountAsync(bool managed, int selects)
+            {
+                int pid;
+                await using (NpgsqlConnection session = await nodeA.OpenAsync(Database, token))
+                {
+                    pid = session.ProcessID;
+                    await using (NpgsqlCommand draw = new($"SELECT nextval('{(managed ? "s1" : "plain_s")}')", session) { CommandTimeout = 300 })
+                    {
+                        _ = await draw.ExecuteScalarAsync(token);
+                    }
+
+                    await using NpgsqlBatch batch = new(session) { EnableErrorBarriers = true, Timeout = 600 };
+                    for (int i = 0; i < selects; i++)
+                    {
+                        batch.BatchCommands.Add(new NpgsqlBatchCommand("SELECT 1"));
+                    }
+
+                    _ = await batch.ExecuteNonQueryAsync(token);
+                }
+
+                string file = Path.Join(counts.FullName, $"cg.{pid.ToString(CultureInfo.InvariantCulture)}");
+                Stopwatch waited = Stopwatch.StartNew();
+                while (true)
+                {
+                    if (File.Exists(file) && File.ReadLines(file).Any(line => line.StartsWith("totals:", StringComparison.Ordinal)))
+                    {
+                        return Read(file);
+                    }
+
+                    Assert.IsLessThan(TimeSpan.FromMinutes(3), waited.Elapsed, $"callgrind's count of backend {pid}");
+                    await Task.Delay(200, token);
+                }
+            }
+
+            // The sessions alternate, so that the server's own work beside them falls on each side alike.
+            (long Total, long Worf) drewShort = await CountAsync(true, 100);
+            (long Total, long Worf) plainShort = await CountAsync(false, 100);
+            (long Total, long Worf) drewLong = await CountAsync(true, 400);
+            (long Total, long Worf) plainLong = await CountAsync(false, 400);
+            double afterDraw = (drewLong.Total - drewShort.Total) / 300.0;
+            double withoutDraw = (plainLong.Total - plainShort.Total) / 300.0;
+            double worfAfterDraw = (drewLong.Worf - drewShort.Worf) / 300.0;
+            double worfWithoutDraw = (plainLong.Worf - plainShort.Worf) / 300.0;
+            string counted = string.Create(CultureInfo.InvariantCulture,
+                $"a SELECT 1 ran {afterDraw:F0} instructions, {worfAfterDraw:F0} in worf.so, in sessions that drew from the managed sequence first, and {withoutDraw:F0}, {worfWithoutDraw:F0} in worf.so, in sessions that drew from the plain one");
+            TestContext.WriteLine(counted);
+            Assert.IsLessThan(50, worfAfterDraw - worfWithoutDraw, counted);
+            Assert.IsLessThan(50, afterDraw - withoutDraw, counted);
+        }
+        finally
+        {
+            await nodeA.StopAsync("fast", token);
+            await nodeA.StartServerAsync(token);
+        }
+    }
+
+    /// <summary>
     /// Statements in worf's database that draw from no managed sequence cost what they cost in a database without worf,
     /// less than 1.1 times as long, and so do they in a session there that drew from the managed sequence first, where
     /// worf's abort callbacks ran at every later transaction's events (3703), and in a database where worf manages no
@@ -7058,6 +7209,7 @@ public sealed partial class SequenceRangeTests
             // against the rounds of the next attempt.
             Dictionary<string, TimeSpan> fastest = [];
             Dictionary<string, BackendUse> used = [];
+            RoundCosts costs = new();
             List<double> managedPairs = [];
             List<double> plainPairs = [];
             bool Slow() => Median(managedPairs) >= managedBound || Median(plainPairs) >= plainBound;
@@ -7065,6 +7217,7 @@ public sealed partial class SequenceRangeTests
             {
                 fastest = runs.ToDictionary(run => run.Name, _ => TimeSpan.MaxValue);
                 used = runs.ToDictionary(run => run.Name, _ => default(BackendUse));
+                costs = new();
                 managedPairs = [];
                 plainPairs = [];
                 // Each side runs in SessionsASide sessions, each round in the next, as a session's kernel time and its
@@ -7101,6 +7254,7 @@ public sealed partial class SequenceRangeTests
                                     .Replace("{1}", (first + i).ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)));
                             }
 
+                            Dictionary<int, (int Place, long Cycles)> threads = round >= WarmRounds ? BackendUse.ReadThreads(measured.ProcessID) : [];
                             BackendUse before = BackendUse.Read(measured.ProcessID);
                             Stopwatch timing = Stopwatch.StartNew();
                             await using (NpgsqlDataReader reader = await batch.ExecuteReaderAsync(token))
@@ -7119,9 +7273,11 @@ public sealed partial class SequenceRangeTests
                             BackendUse spent = BackendUse.Read(measured.ProcessID) - before;
                             used[runs[run].Name] += round >= WarmRounds ? spent : default;
                             took[runs[run].Name] = RoundCost(timing.Elapsed, spent);
-                            if (round >= WarmRounds && timing.Elapsed < fastest[runs[run].Name])
+                            costs.Add(runs[run].Name, round % SessionsASide, took[runs[run].Name]);
+                            if (round >= WarmRounds)
                             {
-                                fastest[runs[run].Name] = timing.Elapsed;
+                                costs.AddThreads(runs[run].Name, threads, BackendUse.ReadThreads(measured.ProcessID));
+                                fastest[runs[run].Name] = timing.Elapsed < fastest[runs[run].Name] ? timing.Elapsed : fastest[runs[run].Name];
                             }
                         }
 
@@ -7143,7 +7299,7 @@ public sealed partial class SequenceRangeTests
 
             TestContext.WriteLine($"{what}: {string.Join(", ", fastest.Select(run => $"{run.Key} {run.Value.TotalMilliseconds:F3} ms"))}, " +
                 $"medians of the paired rounds {Median(managedPairs):F3} managed and {Median(plainPairs):F3} plain; the servers " +
-                string.Join(", ", used.Select(side => $"{side.Key} {side.Value}")));
+                string.Join(", ", used.Select(side => $"{side.Key} {side.Value}")) + $"; {costs}");
             if (Slow())
             {
                 // What the guard did with 50 more of the form, sent one at a time in a session that logs the guard's
@@ -7163,7 +7319,7 @@ public sealed partial class SequenceRangeTests
                 int read = lines.Count(line => line.Contains("read a statement's plan for its calls of nextval", StringComparison.Ordinal));
                 slow.Add($"{what}, whose paired rounds took {Median(managedPairs):F3} times as long over a managed sequence and {Median(plainPairs):F3} " +
                     $"over a plain one as without worf (fastest {fastest["managed"]}, {fastest["plain"]} and {fastest["without worf"]}), the servers over " +
-                    $"the measured rounds {string.Join(", ", used.Select(side => $"{side.Key} {side.Value}"))}; of 50 more over " +
+                    $"the measured rounds {string.Join(", ", used.Select(side => $"{side.Key} {side.Value}"))}; {costs}; of 50 more over " +
                     $"the managed sequence, the guard kept {kept} and read the plans of {read}");
             }
         }

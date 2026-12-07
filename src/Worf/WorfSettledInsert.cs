@@ -1,3 +1,5 @@
+using Ankus.Postgres;
+
 namespace Worf;
 
 /// <summary>
@@ -93,6 +95,12 @@ internal sealed class WorfSettledInsert
     internal (nint Run, long Version, long Local, long Changes) ReadyWithin { get; set; } = (0, -1, -1, -1);
 
     /// <summary>
+    /// Gets the opcode each draw's step had when its kind was last looked up, and that kind, so that a statement that
+    /// finds the same opcode at the step knows its kind without the lookup, which cost it 44 instructions.
+    /// </summary>
+    internal (long Opcode, ExprEvalOp Kind)[] Kinds => _kinds ??= new (long, ExprEvalOp)[Draws.Length];
+
+    /// <summary>
     /// Gets the entry's number, which no other entry of the backend has.
     /// </summary>
     internal long Number { get; } = ++s_numbers;
@@ -104,4 +112,6 @@ internal sealed class WorfSettledInsert
     internal bool Bound { get; set; }
 
     private static long s_numbers;
+
+    private (long Opcode, ExprEvalOp Kind)[]? _kinds;
 }

@@ -7163,13 +7163,53 @@ internal static partial class SequenceRangeGuard
 
     /// <summary>
     /// Gets whether the guard kept an entry for a statement's plan that goes as the plan's memory does, which the
-    /// statement then goes by unless something changed since.
+    /// statement then goes by unless something changed since. Only an INSERT's plan, or a SELECT's of rows one node
+    /// works out with nothing under it, is kept, so any other is looked up no more: the lookup cost a read of a row by
+    /// its key 21 instructions.
     /// </summary>
     /// <param name="queryDesc">The statement.</param>
     /// <returns>Whether it did.</returns>
     internal static unsafe bool KeptPlan(QueryDesc* queryDesc)
-        => s_settled.Count != 0 && queryDesc->plannedstmt is not null && s_settled.TryGetValue((nint)queryDesc->plannedstmt, out WorfSettledInsert? kept) &&
-            kept.Bound && kept.Tree == (nint)queryDesc->plannedstmt->planTree;
+    {
+        s_foundBeforeWalk = default;
+        PlannedStmt* planned = queryDesc->plannedstmt;
+        if ((s_settled.Count == 0 && s_lastByShape is null) || planned is null || planned->planTree is null ||
+            planned->planTree->type is not (NodeTag.T_ModifyTable or NodeTag.T_Result or NodeTag.T_FunctionScan or NodeTag.T_ValuesScan))
+        {
+            return false;
+        }
+
+        if (s_settled.Count != 0 && s_settled.TryGetValue((nint)planned, out WorfSettledInsert? kept) && kept.Bound && kept.Tree == (nint)planned->planTree)
+        {
+            return true;
+        }
+
+        // A statement on its own whose plan has the shape of the last one found by its shape, as an INSERT whose values
+        // the client writes in each time has, goes to the guard without the walk too, and the guard goes by what it
+        // found: the walk cost such an INSERT 206 instructions before the guard found its shape.
+        if (s_foundByShape && s_lastByShape?.Shape is { } lastShape && queryDesc->sourceText is not null && !Within())
+        {
+            WorfShapeMatcher matcher = new(lastShape);
+            if (ShapeInto(queryDesc, ref matcher) && matcher.Matches)
+            {
+                s_foundBeforeWalk = ((nint)queryDesc, s_lastByShape);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // The statement KeptPlan found by its shape before the walk, and what it found, which the same statement's start
+    // goes by: KeptPlan forgets it as the next statement starts, and so does a statement that starts while the guard
+    // follows another, which KeptPlan doesn't look at, so that a statement at the place of one that failed before its
+    // start finds nothing of that one's.
+    private static (nint Query, WorfSettledInsert? Kept) s_foundBeforeWalk;
+
+    /// <summary>
+    /// Forgets the statement KeptPlan found by its shape, for one that starts without KeptPlan's look.
+    /// </summary>
+    internal static void ForgetFoundBeforeWalk() => s_foundBeforeWalk = default;
 
     // What the last statement found by its shape went by, which the next is set against first.
     private static WorfSettledInsert? s_lastByShape;
@@ -7646,7 +7686,7 @@ internal static partial class SequenceRangeGuard
             // each time read and hashed its text for nothing first, 280 instructions. A plan of a kept one's shape has
             // its nodes too, as the shape's walk checks the node that works its rows out has none under it, so its
             // nodes aren't walked again.
-            kept = s_foundByShape ? KeptByShape(queryDesc) : null;
+            kept = s_foundBeforeWalk.Query == (nint)queryDesc ? s_foundBeforeWalk.Kept : s_foundByShape ? KeptByShape(queryDesc) : null;
             byShape = kept is not null;
             if (kept is null)
             {
@@ -7859,7 +7899,13 @@ internal static partial class SequenceRangeGuard
 
             ExprEvalStep* at = &works->steps[step];
             bool calls = !identity && (nint)at->d.func.fn_addr.DangerousGetAddress() == s_nextval && at->d.func.nargs == 1;
-            ExprEvalOp kind = identity || calls ? StepKind(works, at) : default;
+            ref (long Opcode, ExprEvalOp Kind) known = ref kept.Kinds[i];
+            if ((identity || calls) && (known.Opcode != at->opcode || known.Opcode == 0))
+            {
+                known = (at->opcode, StepKind(works, at));
+            }
+
+            ExprEvalOp kind = identity || calls ? known.Kind : default;
             firstKind = i == 0 ? kind : firstKind;
             stands = identity
                 ? kind == ExprEvalOp.EEOP_NEXTVALUEEXPR && at->d.nextvalueexpr.seqid == seqoid && ReadDraw()
@@ -8466,6 +8512,51 @@ internal static partial class SequenceRangeGuard
     {
         WorfDrawBracket* bracket = (WorfDrawBracket*)step->d.cparam.paramarg;
         byte form = GuardedForm;
+
+        // A draw of those the bracket took from the sequence's pool at once, after the first, reads the bracket, the
+        // mark the first set, which stays for them all, and the two words a switch changes: this backend's own state
+        // was checked as the draws were taken and the first was drawn, as DrawsPooled checks it, and only worf's code
+        // changes it, which may run between two rows only where a row starts a statement or a call that goes through
+        // the guard, which clears the mark. The checks cost each row of an INSERT ... SELECT into an identity column
+        // 45 of DrawStep's 97 instructions (3403).
+        long* fast = s_fastDraws;
+        if (bracket->Pooled > 0 && s_fastSlot is not null && Volatile.Read(ref *s_fastSlot) == 1 && Volatile.Read(ref fast[WorfFastDraws.Pending]) == 0 &&
+            Volatile.Read(ref fast[WorfFastDraws.Changes]) == bracket->PoolChanges && bracket->PoolChanges == s_changesRead)
+        {
+            bracket->Pooled--;
+            form = DirectForm(bracket);
+        }
+        else
+        {
+            form = SlowDrawForm(bracket);
+        }
+
+        if (bracket->Compiled)
+        {
+            bracket->Goes = form == GuardedForm ? 0UL : 1UL;
+            bracket->Unchecking = form == UncheckedForm ? 1UL : 0UL;
+            bracket->Form = form;
+            return;
+        }
+
+        if (form != bracket->Form)
+        {
+            step[1] = form == OwnForm ? bracket->Own : form == UncheckedForm ? bracket->Unchecked : bracket->Guarded;
+            bracket->Form = form;
+        }
+
+        // The step after the draw counts it under way no more, unless the bracket has more of the draws it took from the
+        // pool at once to draw, for which the mark stays: a switch waits at most for a take's rows, and each of them
+        // still checks for a switch pending and a change to the blocks before it draws.
+        step[2].d.constval.value = form != GuardedForm && bracket->Pooled > 0 ? 1UL : 0UL;
+    }
+
+    // The form a bracketed draw takes where it isn't one of a take's draws after the first: as DrawStep says. It stays
+    // out of DrawStep, whose frame would otherwise keep the registers it uses for every row.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static unsafe byte SlowDrawForm(WorfDrawBracket* bracket)
+    {
+        byte form = GuardedForm;
         try
         {
             // A draw takes one of those the bracket took from the sequence's pool first, while it has them.
@@ -8493,24 +8584,7 @@ internal static partial class SequenceRangeGuard
             form = GuardedForm;
         }
 
-        if (bracket->Compiled)
-        {
-            bracket->Goes = form == GuardedForm ? 0UL : 1UL;
-            bracket->Unchecking = form == UncheckedForm ? 1UL : 0UL;
-            bracket->Form = form;
-            return;
-        }
-
-        if (form != bracket->Form)
-        {
-            step[1] = form == OwnForm ? bracket->Own : form == UncheckedForm ? bracket->Unchecked : bracket->Guarded;
-            bracket->Form = form;
-        }
-
-        // The step after the draw counts it under way no more, unless the bracket has more of the draws it took from the
-        // pool at once to draw, for which the mark stays: a switch waits at most for a take's rows, and each of them
-        // still checks for a switch pending and a change to the blocks before it draws.
-        step[2].d.constval.value = form != GuardedForm && bracket->Pooled > 0 ? 1UL : 0UL;
+        return form;
     }
 
     // Deals with the expressions that started a call in a subtransaction that aborts before PL/pgSQL told of a

@@ -483,15 +483,25 @@ internal sealed class TestNode : IAsyncDisposable
     /// <param name="cancellationToken">Cancels waiting for the server.</param>
     /// <param name="options">Options for the server's command line, such as <c>-c name=value</c>, or null.</param>
     /// <param name="environment">Environment variables the server gets besides this process's, or null.</param>
+    /// <param name="postgres">The program pg_ctl starts as the server, such as a script that runs the installation's
+    /// postgres under a tool, or null for the installation's own.</param>
     /// <returns>The work.</returns>
     public Task StartServerAsync(CancellationToken cancellationToken, string? options = null,
-        IReadOnlyDictionary<string, string>? environment = null)
+        IReadOnlyDictionary<string, string>? environment = null, string? postgres = null)
     {
         _heldPort?.Dispose();
         _heldPort = null;
         return RunPgCtlAsync(["start", "-D", Cluster.DataDirectory, "-l", RestartLogPath, "-w", "-t", "180",
-            .. options is null ? Array.Empty<string>() : ["-o", options]], cancellationToken, environment);
+            .. options is null ? Array.Empty<string>() : ["-o", options], .. postgres is null ? Array.Empty<string>() : ["-p", postgres]],
+            cancellationToken, environment);
     }
+
+    /// <summary>
+    /// Gets the path of one of the installation's programs.
+    /// </summary>
+    /// <param name="program">The program's name, such as <c>postgres</c>.</param>
+    /// <returns>The path.</returns>
+    public string ProgramPathOf(string program) => ProgramPath(program);
 
     /// <summary>
     /// Reads the node's server log, and what the server wrote after <see cref="StartServerAsync"/>.
