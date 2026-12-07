@@ -6578,9 +6578,13 @@ public sealed partial class SequenceRangeTests
         string[] lines = [.. node.ReadLog()[logpos..].Split('\n').Where(line => line.Contains($"[{probing.ProcessID}]", StringComparison.Ordinal))
             .Select(line => line.TrimEnd())];
         int Count(string note) => lines.Count(line => line.EndsWith(note, StringComparison.Ordinal));
+        string[] counted = ["found by its plan", "found by its text", "found by its plan's shape", "followed a statement in full", "hid a table's triggers", "walked a statement's plan"];
+        string notes = string.Join("; ", lines.Where(line => line.Contains("DEBUG:", StringComparison.Ordinal) && !counted.Any(note => line.Contains(note, StringComparison.Ordinal)))
+            .Select(line => line[(line.IndexOf("DEBUG:", StringComparison.Ordinal) + 6)..].Trim()).GroupBy(note => note).OrderByDescending(group => group.Count()).Take(6)
+            .Select(group => $"{group.Count()} x {group.Key}"));
         return new(Count("went by what the guard kept of a statement, found by its plan"), Count("went by what the guard kept of a statement, found by its text"),
             Count("went by what the guard kept of a statement, found by its plan's shape"), Count("followed a statement in full"),
-            Count("hid a table's triggers as a statement the guard kept started"), Count("walked a statement's plan to leave it alone"));
+            Count("hid a table's triggers as a statement the guard kept started"), Count("walked a statement's plan to leave it alone"), notes);
     }
 
     // The middle of a cost test's ratios of paired rounds, the mean of the two in the middle for an even count, or 1

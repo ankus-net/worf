@@ -9,9 +9,11 @@ namespace Worf.Tests;
 /// <param name="Full">The runs the guard followed in full.</param>
 /// <param name="Hid">The runs that hid their table's triggers as they started.</param>
 /// <param name="Walked">The runs the guard left alone after a walk of the plan.</param>
-internal sealed record WorfGuardWays(int Plan, int Text, int Shape, int Full, int Hid, int Walked)
+/// <param name="Notes">The guard's other notes at DEBUG1, the most frequent first, with their counts.</param>
+internal sealed record WorfGuardWays(int Plan, int Text, int Shape, int Full, int Hid, int Walked, string Notes)
 {
     /// <inheritdoc/>
     public override string ToString()
-        => $"found {Plan} by plan, {Text} by text and {Shape} by shape, followed {Full} in full, hid {Hid} tables' triggers and walked {Walked} plans";
+        => $"found {Plan} by plan, {Text} by text and {Shape} by shape, followed {Full} in full, hid {Hid} tables' triggers and walked {Walked} plans" +
+            (Notes.Length > 0 ? $" ({Notes})" : "");
 }

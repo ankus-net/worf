@@ -7076,13 +7076,23 @@ internal static partial class SequenceRangeGuard
         told->arg = bound;
         s_resetRegistrar(memory, told);
         kept.Bound = true;
+        if (WorfLog.WritesDebug1)
+        {
+            WorfLog.Debug1($"bound what the guard kept of a statement to its plan's memory, {Worf.FromServer(memory->name)}");
+        }
     }
+
+    // How many entries the guard kept went as the memory of their plans did, which a statement the guard follows in full
+    // notes where the server writes messages at DEBUG1.
+    private static long s_entriesGone;
+    private static long s_entriesGoneNoted;
 
     // Removes the entry a plan's memory held, as the memory goes, unless another took its place.
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe void PlanGone(void* arg)
     {
         long* bound = (long*)arg;
+        s_entriesGone++;
         if (s_settled.TryGetValue((nint)bound[0], out WorfSettledInsert? kept) && kept.Number == bound[1])
         {
             _ = s_settled.Remove((nint)bound[0]);
@@ -7645,6 +7655,13 @@ internal static partial class SequenceRangeGuard
             s_gatingAfterAll || s_namingGrantors || s_countingDown || Worf.InOwnSql || s_gating.Count != 0 || s_gates.Count != 0 ||
             Quiet() || !ReferenceEquals(SearchPath(), kept.SearchPath))
         {
+            if (WorfLog.WritesDebug1)
+            {
+                WorfLog.Debug1($"what the guard kept of a statement didn't serve: stamp {kept.Stamp != (s_tablesStamp, s_version, s_localVersion)}, " +
+                    $"nodes {!byShape && !samePlan && !HasPlanNodes(planned->planTree, kept.Nodes)}, changes {Volatile.Read(ref s_fastDraws[WorfFastDraws.Changes]) != s_changesRead}, " +
+                    $"gates {s_gating.Count != 0 || s_gates.Count != 0 || s_gatingAfterAll}, search path {!ReferenceEquals(SearchPath(), kept.SearchPath)}");
+            }
+
             return false;
         }
 
@@ -7742,7 +7759,15 @@ internal static partial class SequenceRangeGuard
     /// <summary>
     /// Notes that a statement the guard follows went by nothing it kept, where the server writes messages at DEBUG1.
     /// </summary>
-    internal static void NoteFollowedInFull() => NoteWay(FollowedInFull);
+    internal static void NoteFollowedInFull()
+    {
+        NoteWay(FollowedInFull);
+        if (WorfLog.WritesDebug1 && s_entriesGone != s_entriesGoneNoted)
+        {
+            s_entriesGoneNoted = s_entriesGone;
+            WorfLog.Debug1($"entries the guard kept that went with their plans' memory: {s_entriesGone}");
+        }
+    }
 
     /// <summary>
     /// Brackets the draws of a statement that goes by what the guard kept of it, once its plan has started, where
