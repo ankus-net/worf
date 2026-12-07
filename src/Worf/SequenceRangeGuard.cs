@@ -6716,6 +6716,13 @@ internal static partial class SequenceRangeGuard
             index < 0 || index >= state->steps_len || state->steps_len + (again ? CompiledBracketSteps : 2) > state->steps_alloc ||
             !StepsInLine(state, out bool jumps))
         {
+            if (WorfLog.WritesDebug1)
+            {
+                string kinds = string.Join(" ", Enumerable.Range(0, state->steps_len).Select(i => StepKind(state, &state->steps[i]).ToString()));
+                WorfLog.Debug1($"bracketed no draw: slot {s_fastSlot is not null}, again {again}, interpreted {(state->flags & InterpreterInitialized) != 0}, " +
+                    $"interpreter {(nint)state->evalfunc_private == s_interpreter}, index {index}, steps {state->steps_len} of {state->steps_alloc}, in line {StepsInLine(state, out _)}, kinds {kinds}");
+            }
+
             return 0;
         }
 
