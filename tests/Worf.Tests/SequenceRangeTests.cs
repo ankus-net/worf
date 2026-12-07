@@ -6267,7 +6267,7 @@ public sealed partial class SequenceRangeTests
             {
                 for (int i = 0; i < 10; i++)
                 {
-                    Dictionary<string, TimeSpan> took = [];
+                    Dictionary<string, double> took = [];
                     foreach ((NpgsqlConnection connection, string table, string name) in i % 2 == 0 ? runs : [.. runs.Reverse()])
                     {
                         await using (NpgsqlCommand run = new(statement.Replace("{0}", table, StringComparison.Ordinal), connection) { CommandTimeout = 120 })
@@ -6276,8 +6276,9 @@ public sealed partial class SequenceRangeTests
                             Stopwatch timing = Stopwatch.StartNew();
                             _ = await run.ExecuteNonQueryAsync(token);
                             timing.Stop();
-                            used[name] += i >= 2 ? BackendUse.Read(connection.ProcessID) - before : default;
-                            took[name] = timing.Elapsed;
+                            BackendUse spent = BackendUse.Read(connection.ProcessID) - before;
+                            used[name] += i >= 2 ? spent : default;
+                            took[name] = RoundCost(timing.Elapsed, spent);
                             if (i >= 2 && timing.Elapsed < fastest[name])
                             {
                                 fastest[name] = timing.Elapsed;
@@ -6289,10 +6290,10 @@ public sealed partial class SequenceRangeTests
 
                     if (i >= 2)
                     {
-                        managedPairs.Add(took["managed"].TotalMilliseconds / took["plain"].TotalMilliseconds);
+                        managedPairs.Add(took["managed"] / took["plain"]);
                         if (single)
                         {
-                            plainPairs.Add(took["plain"].TotalMilliseconds / took["bare"].TotalMilliseconds);
+                            plainPairs.Add(took["plain"] / took["bare"]);
                         }
                     }
                 }
@@ -6431,8 +6432,8 @@ public sealed partial class SequenceRangeTests
                 (NpgsqlConnection Connection, string Text, bool Managed)[] runs = [(withManaged, Text("s1"), true), (withPlain, Text("plain_s"), false)];
                 for (int round = 0; round < 10; round++)
                 {
-                    TimeSpan managedRound = TimeSpan.Zero;
-                    TimeSpan plainRound = TimeSpan.Zero;
+                    double managedRound = 0;
+                    double plainRound = 0;
                     foreach ((NpgsqlConnection connection, string text, bool isManaged) in round % 2 == 0 ? runs : [.. runs.Reverse()])
                     {
                         // The round's commands go to the server at once, each its own transaction, as they would one after
@@ -6466,8 +6467,8 @@ public sealed partial class SequenceRangeTests
                             used[what] = isManaged ? (used[what].Managed + spent, used[what].Plain) : (used[what].Managed, used[what].Plain + spent);
                         }
 
-                        managedRound = isManaged ? timing.Elapsed : managedRound;
-                        plainRound = isManaged ? plainRound : timing.Elapsed;
+                        managedRound = isManaged ? RoundCost(timing.Elapsed, spent) : managedRound;
+                        plainRound = isManaged ? plainRound : RoundCost(timing.Elapsed, spent);
                         if (round >= 2 && isManaged && timing.Elapsed < managed)
                         {
                             managed = timing.Elapsed;
@@ -6480,7 +6481,7 @@ public sealed partial class SequenceRangeTests
 
                     if (round >= 2)
                     {
-                        paired[what].Add(managedRound.TotalMilliseconds / plainRound.TotalMilliseconds);
+                        paired[what].Add(managedRound / plainRound);
                     }
                 }
 
@@ -6565,6 +6566,12 @@ public sealed partial class SequenceRangeTests
     private const int WarmRounds = SessionsASide;
     private const int MeasuredRounds = 9;
     private const double PlainControl = 1.05;
+
+    // What a cost test's round counts as its cost: on Windows, the cycles the server's processors ran it, as its
+    // processor time comes in ticks of 15.6 ms and a round's time there holds the host's and the client's scheduling,
+    // which differ from one session to another by more than worf's work; elsewhere the round's time, in milliseconds.
+    private static double RoundCost(TimeSpan elapsed, BackendUse spent) =>
+        OperatingSystem.IsWindows() && spent.Cycles > 0 ? spent.Cycles : elapsed.TotalMilliseconds;
 
     // Which way the guard took a statement's runs, in a session that logs at DEBUG1, as the guard notes each: by what
     // it kept, found by the plan, the text or the plan's shape; followed in full; with its table's triggers hidden; and
@@ -6732,7 +6739,7 @@ public sealed partial class SequenceRangeTests
                         string[] texts = [.. Enumerable.Range(0, times).Select(i => string.Format(CultureInfo.InvariantCulture, statement, next + i,
                             ((next + i) % 100000) + 1))];
                         next += times;
-                        Dictionary<string, TimeSpan> took = [];
+                        Dictionary<string, double> took = [];
                         foreach (int run in round % 2 == 0 ? Enumerable.Range(0, runs.Length) : Enumerable.Range(0, runs.Length).Reverse())
                         {
                             await using NpgsqlBatch batch = new(sessions[run]) { EnableErrorBarriers = true, Timeout = 120 };
@@ -6745,8 +6752,9 @@ public sealed partial class SequenceRangeTests
                             Stopwatch timing = Stopwatch.StartNew();
                             _ = await batch.ExecuteNonQueryAsync(token);
                             timing.Stop();
-                            used[runs[run].Name] += round >= 2 ? BackendUse.Read(sessions[run].ProcessID) - before : default;
-                            took[runs[run].Name] = timing.Elapsed;
+                            BackendUse spent = BackendUse.Read(sessions[run].ProcessID) - before;
+                            used[runs[run].Name] += round >= 2 ? spent : default;
+                            took[runs[run].Name] = RoundCost(timing.Elapsed, spent);
                             if (round >= 2 && timing.Elapsed < fastest[runs[run].Name])
                             {
                                 fastest[runs[run].Name] = timing.Elapsed;
@@ -6755,9 +6763,9 @@ public sealed partial class SequenceRangeTests
 
                         if (round >= 2)
                         {
-                            worfPairs.Add(took["worf's"].TotalMilliseconds / took["without worf"].TotalMilliseconds);
-                            drewPairs.Add(took["after a draw"].TotalMilliseconds / took["without worf"].TotalMilliseconds);
-                            unmanagedPairs.Add(took["unmanaged"].TotalMilliseconds / took["without worf"].TotalMilliseconds);
+                            worfPairs.Add(took["worf's"] / took["without worf"]);
+                            drewPairs.Add(took["after a draw"] / took["without worf"]);
+                            unmanagedPairs.Add(took["unmanaged"] / took["without worf"]);
                         }
                     }
                 }
@@ -6910,7 +6918,7 @@ public sealed partial class SequenceRangeTests
                     {
                         string[] texts = statements(next);
                         next += 10000;
-                        Dictionary<string, TimeSpan> took = [];
+                        Dictionary<string, double> took = [];
                         int turn = round % SessionsASide * runs.Length;
                         foreach (int run in round % 2 == 0 ? Enumerable.Range(0, runs.Length) : Enumerable.Range(0, runs.Length).Reverse())
                         {
@@ -6925,8 +6933,9 @@ public sealed partial class SequenceRangeTests
                             Stopwatch timing = Stopwatch.StartNew();
                             _ = await batch.ExecuteNonQueryAsync(token);
                             timing.Stop();
-                            used[runs[run].Name] += round >= WarmRounds ? BackendUse.Read(measured.ProcessID) - before : default;
-                            took[runs[run].Name] = timing.Elapsed;
+                            BackendUse spent = BackendUse.Read(measured.ProcessID) - before;
+                            used[runs[run].Name] += round >= WarmRounds ? spent : default;
+                            took[runs[run].Name] = RoundCost(timing.Elapsed, spent);
                             if (round >= WarmRounds && timing.Elapsed < fastest[runs[run].Name])
                             {
                                 fastest[runs[run].Name] = timing.Elapsed;
@@ -6935,8 +6944,8 @@ public sealed partial class SequenceRangeTests
 
                         if (round >= WarmRounds)
                         {
-                            managedPairs.Add(took["managed"].TotalMilliseconds / took["without worf"].TotalMilliseconds);
-                            plainPairs.Add(took["plain"].TotalMilliseconds / took["without worf"].TotalMilliseconds);
+                            managedPairs.Add(took["managed"] / took["without worf"]);
+                            plainPairs.Add(took["plain"] / took["without worf"]);
                         }
                     }
                 }
@@ -6986,7 +6995,7 @@ public sealed partial class SequenceRangeTests
     /// session there. Each side runs in three sessions, a round's commands sent at once in the next session of each,
     /// and the median of its nine rounds, each over a sequence against the database without worf's beside it, counts,
     /// after one in each session that warms it up, measured again in new sessions, four times at most, before it
-    /// counts as slow. On Windows, the servers' figures give the cycles their processors ran. The test's threads stay on one processor as it measures, as OneProcessor says.
+    /// counts as slow. On Windows a round counts the cycles its server's processors ran, as RoundCost says. The test's threads stay on one processor as it measures, as OneProcessor says.
     /// Commits don't wait for the disk. The sessions don't compile with JIT, which
     /// CommandsThatDrawOnceCostWhatPlainOnesDo measures: with a run's JIT costs at 0, PostgreSQL compiled each new text
     /// over the plain sequence and without worf, 2.9 ms a SELECT nextval, as it doesn't over a managed one, whose cheap
@@ -7070,7 +7079,7 @@ public sealed partial class SequenceRangeTests
                         // Each round's statements are new to every session, and the same in each but for the sequence.
                         long first = next;
                         next += times;
-                        Dictionary<string, TimeSpan> took = [];
+                        Dictionary<string, double> took = [];
                         int turn = round % SessionsASide * runs.Length;
                         foreach (int run in round % 2 == 0 ? Enumerable.Range(0, runs.Length) : Enumerable.Range(0, runs.Length).Reverse())
                         {
@@ -7097,8 +7106,9 @@ public sealed partial class SequenceRangeTests
                             }
 
                             timing.Stop();
-                            used[runs[run].Name] += round >= WarmRounds ? BackendUse.Read(measured.ProcessID) - before : default;
-                            took[runs[run].Name] = timing.Elapsed;
+                            BackendUse spent = BackendUse.Read(measured.ProcessID) - before;
+                            used[runs[run].Name] += round >= WarmRounds ? spent : default;
+                            took[runs[run].Name] = RoundCost(timing.Elapsed, spent);
                             if (round >= WarmRounds && timing.Elapsed < fastest[runs[run].Name])
                             {
                                 fastest[runs[run].Name] = timing.Elapsed;
@@ -7107,8 +7117,8 @@ public sealed partial class SequenceRangeTests
 
                         if (round >= WarmRounds)
                         {
-                            managedPairs.Add(took["managed"].TotalMilliseconds / took["without worf"].TotalMilliseconds);
-                            plainPairs.Add(took["plain"].TotalMilliseconds / took["without worf"].TotalMilliseconds);
+                            managedPairs.Add(took["managed"] / took["without worf"]);
+                            plainPairs.Add(took["plain"] / took["without worf"]);
                         }
                     }
                 }
