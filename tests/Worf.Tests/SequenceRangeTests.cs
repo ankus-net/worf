@@ -6811,9 +6811,47 @@ public sealed partial class SequenceRangeTests
 
     // The ceilings StatementsStayUnderTheirInstructionCeilings holds each form to on each version: #39's merge commit's
     // own counts in CI's Linux jobs plus 3%, of worf's extra instructions a unit over the database without worf and of
-    // the instructions in worf.so.
+    // the instructions in worf.so, the higher of two dispatched runs' two counts each (47928842150 and 47933525352, of
+    // the same worf as the merge commit's). The counts leave out what PostgreSQL's builds with assertions do to check
+    // memory, as CallgrindServer says, so they differ from a build's without assertions: on PGDG's 17.12 the new-text
+    // SELECT nextval took 3,774 more over a managed sequence, where CI's 17 counts 3,373.
     private static readonly Dictionary<(int Version, string Form), (int Extra, int Worf)> s_instructionCeilings = new()
     {
+        [(15, "SELECT 1")] = (896, 428),
+        [(15, "new-text SELECT nextval, plain sequence")] = (1761, 433),
+        [(15, "new-text SELECT nextval, managed sequence")] = (4180, 611),
+        [(15, "one-row INSERT of a new number, plain sequence")] = (2703, 696),
+        [(15, "one-row INSERT of a new number, managed sequence")] = (4938, 874),
+        [(15, "iteration of a DO block of one-row INSERTs, managed sequence")] = (4114, 590),
+        [(15, "row of an INSERT ... SELECT into an identity column, managed sequence")] = (230, 55),
+        [(16, "SELECT 1")] = (897, 428),
+        [(16, "new-text SELECT nextval, plain sequence")] = (1601, 433),
+        [(16, "new-text SELECT nextval, managed sequence")] = (3974, 611),
+        [(16, "one-row INSERT of a new number, plain sequence")] = (2280, 696),
+        [(16, "one-row INSERT of a new number, managed sequence")] = (4848, 874),
+        [(16, "iteration of a DO block of one-row INSERTs, managed sequence")] = (4107, 589),
+        [(16, "row of an INSERT ... SELECT into an identity column, managed sequence")] = (193, 55),
+        [(17, "SELECT 1")] = (892, 428),
+        [(17, "new-text SELECT nextval, plain sequence")] = (1588, 433),
+        [(17, "new-text SELECT nextval, managed sequence")] = (3475, 611),
+        [(17, "one-row INSERT of a new number, plain sequence")] = (2277, 696),
+        [(17, "one-row INSERT of a new number, managed sequence")] = (4725, 874),
+        [(17, "iteration of a DO block of one-row INSERTs, managed sequence")] = (4207, 589),
+        [(17, "row of an INSERT ... SELECT into an identity column, managed sequence")] = (193, 55),
+        [(18, "SELECT 1")] = (877, 425),
+        [(18, "new-text SELECT nextval, plain sequence")] = (1647, 430),
+        [(18, "new-text SELECT nextval, managed sequence")] = (3131, 608),
+        [(18, "one-row INSERT of a new number, plain sequence")] = (2112, 690),
+        [(18, "one-row INSERT of a new number, managed sequence")] = (4991, 868),
+        [(18, "iteration of a DO block of one-row INSERTs, managed sequence")] = (4184, 586),
+        [(18, "row of an INSERT ... SELECT into an identity column, managed sequence")] = (207, 55),
+        [(19, "SELECT 1")] = (880, 425),
+        [(19, "new-text SELECT nextval, plain sequence")] = (1813, 430),
+        [(19, "new-text SELECT nextval, managed sequence")] = (4601, 781),
+        [(19, "one-row INSERT of a new number, plain sequence")] = (3083, 1036),
+        [(19, "one-row INSERT of a new number, managed sequence")] = (5393, 1266),
+        [(19, "iteration of a DO block of one-row INSERTs, managed sequence")] = (5276, 985),
+        [(19, "row of an INSERT ... SELECT into an identity column, managed sequence")] = (206, 55),
     };
 
     /// <summary>
