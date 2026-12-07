@@ -43,6 +43,12 @@ internal struct WorfDrawer
     public long PoolGave;
 
     /// <summary>
+    /// The start of the active block the pool was last filled from: once the sequence has switched to another, the
+    /// draws the pool had left are none of it, and its promise holds back the draws out alone.
+    /// </summary>
+    public long PoolLo;
+
+    /// <summary>
     /// The number of statements that wait for the switch from the active block that <see cref="WaitingFor"/> starts.
     /// </summary>
     public int Waiting;

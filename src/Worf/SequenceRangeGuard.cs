@@ -9056,7 +9056,7 @@ internal static partial class SequenceRangeGuard
         decimal step = Step(seqoid);
         decimal tail = ((decimal)hi - lo) / 20;
         decimal left = (sequence.Ascending ? hi - tail - position : position - lo - tail) / step;
-        left -= drawer.Promised + Math.Max(Pooled(drawer) - own, 0) + drawer.Statements;
+        left -= drawer.Promised + Math.Max(Pooled(seqoid, drawer) - own, 0) + drawer.Statements;
         decimal most = Math.Min(PoolDraws, Math.Max(((decimal)hi - lo) / step / 20, 1));
         return (left <= 0 ? 0 : (long)Math.Min(left / 2, most), position);
     }
@@ -9135,6 +9135,7 @@ internal static partial class SequenceRangeGuard
             Volatile.Write(ref pool[WorfDrawPools.Filling], stamp);
             Volatile.Write(ref pool[WorfDrawPools.Epoch], changes);
             Repool(ref drawer, gave, gave + Math.Max(room, 0));
+            drawer.PoolLo = ActiveLo(seqoid) ?? 0;
         }
         else
         {
@@ -10902,13 +10903,32 @@ internal static partial class SequenceRangeGuard
         }
 
         WorfDrawer drawer = Drawer(seqoid);
-        return Math.Max(drawer.Promised - s_promised.GetValueOrDefault(seqoid).Promised, 0) + Pooled(drawer);
+        return Math.Max(drawer.Promised - s_promised.GetValueOrDefault(seqoid).Promised, 0) + Pooled(seqoid, drawer);
     }
 
     // The values a sequence's pool holds back, as its entry in the shared table counts them: those it may still give,
     // and those out, from whichever block they're drawn, as a draw out when the sequence switched is drawn from the
-    // block switched to.
-    private static long Pooled(WorfDrawer drawer) => drawer.Pooled;
+    // block switched to. Once the sequence has switched from the block the pool was filled from, as the blocks this
+    // backend last read have it, the draws the pool had left are none of the block now active, which no take may draw,
+    // and the promise holds back those out alone, as the pool's word counts them now: the promise as it was filled
+    // counted 49 of a block of 1,000 against every block of 10 after it, which a participant's INSERT waited for a
+    // switch off for good, as no statement got as far as a fill that would have counted it again.
+    private static unsafe long Pooled(uint seqoid, WorfDrawer drawer)
+    {
+        if (drawer.Pooled == 0 || ActiveLo(seqoid) == drawer.PoolLo)
+        {
+            return drawer.Pooled;
+        }
+
+        if (Pools() is null || !s_poolPlaces.TryGetValue(seqoid, out int place))
+        {
+            return drawer.PoolGave;
+        }
+
+        long* pool = s_pools + (place * WorfDrawPools.EntryLongs);
+        return Volatile.Read(ref pool[WorfDrawPools.Key]) == PoolKey(DatabaseId(), seqoid)
+            ? Math.Min(OutOf(Volatile.Read(ref pool[WorfDrawPools.Draws])), drawer.Pooled) : drawer.PoolGave;
+    }
 
     // The start of a sequence's active block, as this backend last read the blocks, or null for none.
     private static long? ActiveLo(uint seqoid)

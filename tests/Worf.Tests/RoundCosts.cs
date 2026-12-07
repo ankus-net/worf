@@ -33,6 +33,11 @@ internal sealed class RoundCosts
     /// <param name="after">Their cycles after it.</param>
     public void AddThreads(string side, Dictionary<int, (int Place, long Cycles)> before, Dictionary<int, (int Place, long Cycles)> after)
     {
+        if (after.Count == 0)
+        {
+            return;
+        }
+
         SortedDictionary<int, long> places = _threads.TryGetValue(side, out SortedDictionary<int, long>? kept) ? kept : _threads[side] = [];
         foreach ((int id, (int place, long cycles)) in after)
         {
