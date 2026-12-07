@@ -7003,6 +7003,14 @@ internal static partial class SequenceRangeGuard
         if (!rowsKept || !planKept || !drawsKept || s_drawsBracketed.Count != s_drawsFound || starting.Draws.Unnamed || starting.Looked != starting.Draws.Calls ||
             s_drawsBracketed.Exists(draw => draw.State != (nint)(&rows->ps_ProjInfo->pi_state)) || s_version < 0)
         {
+            if (WorfLog.WritesDebug1)
+            {
+                WorfLog.Debug1($"kept nothing of a statement: rows {rowsKept}, plan {planKept} (compiles {starting.Compiles}, jit {planned->jitFlags}, " +
+                    $"inserts {query->operation != CmdType.CMD_INSERT || InsertsRowsKept(planned)}, user functions {CallsUserFunctions(planned)}), draws {drawsKept}, " +
+                    $"bracketed {s_drawsBracketed.Count} of {s_drawsFound}, unnamed {starting.Draws.Unnamed}, looked {starting.Looked} of {starting.Draws.Calls}, " +
+                    $"other states {s_drawsBracketed.Exists(draw => draw.State != (nint)(&rows->ps_ProjInfo->pi_state))}");
+            }
+
             return;
         }
 

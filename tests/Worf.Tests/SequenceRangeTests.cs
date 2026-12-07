@@ -6580,7 +6580,7 @@ public sealed partial class SequenceRangeTests
         int Count(string note) => lines.Count(line => line.EndsWith(note, StringComparison.Ordinal));
         string[] counted = ["found by its plan", "found by its text", "found by its plan's shape", "followed a statement in full", "hid a table's triggers", "walked a statement's plan"];
         string notes = string.Join("; ", lines.Where(line => line.Contains("DEBUG:", StringComparison.Ordinal) && !counted.Any(note => line.Contains(note, StringComparison.Ordinal)))
-            .Select(line => line[(line.IndexOf("DEBUG:", StringComparison.Ordinal) + 6)..].Trim()).GroupBy(note => note).OrderByDescending(group => group.Count()).Take(6)
+            .Select(line => line[(line.IndexOf("DEBUG:", StringComparison.Ordinal) + 6)..].Trim()).GroupBy(note => note).OrderByDescending(group => group.Count()).Take(8)
             .Select(group => $"{group.Count()} x {group.Key}"));
         return new(Count("went by what the guard kept of a statement, found by its plan"), Count("went by what the guard kept of a statement, found by its text"),
             Count("went by what the guard kept of a statement, found by its plan's shape"), Count("followed a statement in full"),
