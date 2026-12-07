@@ -344,6 +344,10 @@ jobs:
       - name: Profile
         run: dotnet run eng/profile.cs -- --port 5790 --output artifacts/profile
 
+      # The statements again as the cost tests run them, in new sessions, with each round's cycles.
+      - name: Profile as the tests run
+        run: dotnet run eng/profile.cs -- --port 5790 --output artifacts/profile --as-test
+
       - name: Read the traces
         run: dotnet run eng/etl.cs -- --traces artifacts/profile --symbols "$(cygpath -w "$PWD/src/Worf/bin/ankus/pg18/win-x64/Release");$POSTGRESQL_SYMBOLS"
 

@@ -5537,7 +5537,7 @@ internal static partial class SequenceRangeGuard
         bracket->CheckedAt = -1;
         bracket->CheckingAt = -1;
         bracket->Compiled = true;
-        bracket->Unchecks = UncheckedDraw(state, own, seqoid, false, null, out bracket->Unchecked);
+        bracket->Unchecks = UncheckedDraw(state, &bracket->Own, seqoid, false, null, &bracket->Unchecked);
         bracket->Unchecked.opcode = (long)ExprEvalOp.EEOP_NEXTVALUEEXPR;
         ExprEvalStep* steps = state->steps;
         const int Added = CompiledBracketSteps - 1;
@@ -6747,7 +6747,7 @@ internal static partial class SequenceRangeGuard
         bracket->Guarded = guarded;
         bracket->CheckedAt = -1;
         bracket->CheckingAt = -1;
-        bracket->Unchecks = UncheckedDraw(state, own, seqoid, constant, kind, out bracket->Unchecked);
+        bracket->Unchecks = UncheckedDraw(state, &bracket->Own, seqoid, constant, kind, &bracket->Unchecked);
 
         ExprEvalStep* steps = state->steps;
         Buffer.MemoryCopy(&steps[index + 1], &steps[index + 3], (long)(state->steps_alloc - index - 3) * sizeof(ExprEvalStep),
@@ -6775,15 +6775,16 @@ internal static partial class SequenceRangeGuard
     // Gives the form of a draw's own step that checks no privilege, the step PostgreSQL draws an identity column's
     // value with, which draws as nextval does: for a default's call of nextval that names its sequence with a
     // constant, in a step that counts no calls, where the server gives the address of its GetUserId.
-    private static unsafe bool UncheckedDraw(ExprState* state, ExprEvalStep own, uint seqoid, bool constant, ExprEvalOp? known, out ExprEvalStep without)
+    private static unsafe bool UncheckedDraw(ExprState* state, ExprEvalStep* step, uint seqoid, bool constant, ExprEvalOp? known, ExprEvalStep* without)
     {
-        without = default;
-        if (s_uncheckedCode == 0 || s_currentUser is null || s_nextval == 0 || (nint)own.d.func.fn_addr.DangerousGetAddress() != s_nextval)
+        *without = default;
+        if (s_uncheckedCode == 0 || s_currentUser is null || s_nextval == 0 || (nint)step->d.func.fn_addr.DangerousGetAddress() != s_nextval)
         {
             return false;
         }
 
-        ExprEvalOp kind = known ?? StepKind(state, &own);
+        ref ExprEvalStep own = ref *step;
+        ExprEvalOp kind = known ?? StepKind(state, step);
 #if ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17
         bool calls = kind is ExprEvalOp.EEOP_FUNCEXPR or ExprEvalOp.EEOP_FUNCEXPR_STRICT;
 #else
@@ -6806,11 +6807,11 @@ internal static partial class SequenceRangeGuard
         }
 
         WatchTables();
-        without.opcode = s_uncheckedCode;
-        without.resvalue = own.resvalue;
-        without.resnull = own.resnull;
-        without.d.nextvalueexpr.seqid = seqoid;
-        without.d.nextvalueexpr.seqtypid = BigintOid;
+        without->opcode = s_uncheckedCode;
+        without->resvalue = own.resvalue;
+        without->resnull = own.resnull;
+        without->d.nextvalueexpr.seqid = seqoid;
+        without->d.nextvalueexpr.seqtypid = BigintOid;
         return true;
     }
 
@@ -6898,7 +6899,7 @@ internal static partial class SequenceRangeGuard
     private static readonly Dictionary<nint, WorfSettledInsert> s_settled = [];
     private static readonly Dictionary<long, WorfSettledInsert> s_settledByText = [];
     private static readonly Dictionary<long, WorfSettledInsert> s_settledByShape = [];
-    private static (nint Query, WorfSettledInsert? Insert) s_settledStarting;
+    private static (nint Query, WorfSettledInsert? Insert, bool Within) s_settledStarting;
     private static readonly List<nint> s_settledRunning = [];
 
     // A hash of a statement's own text, eight bytes at a time: a byte at a time cost a statement that went by what the
@@ -7646,7 +7647,8 @@ internal static partial class SequenceRangeGuard
             return false;
         }
 
-        bool within = Within();
+        // A statement KeptPlan found by its shape was one on its own, as KeptPlan found it.
+        bool within = s_foundBeforeWalk.Query != (nint)queryDesc && Within();
         bool byShape = false;
         (nint Start, int Length, long Hash) text = default;
         bool textRead = false;
@@ -7730,7 +7732,7 @@ internal static partial class SequenceRangeGuard
         // five lookups a draw.
         if (!within && kept.ReadyAt == (s_version, s_localVersion))
         {
-            s_settledStarting = ((nint)queryDesc, kept);
+            s_settledStarting = ((nint)queryDesc, kept, within);
             s_way = found;
             return true;
         }
@@ -7741,7 +7743,7 @@ internal static partial class SequenceRangeGuard
         nint run = RunAround();
         if (within && kept.ReadyWithin == (run, s_version, s_localVersion, s_withinChanges))
         {
-            s_settledStarting = ((nint)queryDesc, kept);
+            s_settledStarting = ((nint)queryDesc, kept, within);
             s_way = found;
             return true;
         }
@@ -7789,7 +7791,7 @@ internal static partial class SequenceRangeGuard
             kept.ReadyWithin = (run, s_version, s_localVersion, s_withinChanges);
         }
 
-        s_settledStarting = ((nint)queryDesc, kept);
+        s_settledStarting = ((nint)queryDesc, kept, within);
         s_way = found;
         return true;
     }
@@ -7872,6 +7874,7 @@ internal static partial class SequenceRangeGuard
     internal static unsafe bool StartedSettled(nint queryDesc, bool started)
     {
         WorfSettledInsert? kept = s_settledStarting.Query == queryDesc ? s_settledStarting.Insert : null;
+        bool within = s_settledStarting.Within;
         s_settledStarting = default;
         if (!started || kept is null)
         {
@@ -7914,8 +7917,8 @@ internal static partial class SequenceRangeGuard
 
         // A statement on its own leaves nothing in shared memory but a draw under way, which it lets go as it forgets
         // itself as its executor state goes, which it does after a failure too, so it takes none of the guard's
-        // callbacks: what it noted is forgotten as the next statement starts, or then.
-        bool within = Within();
+        // callbacks: what it noted is forgotten as the next statement starts, or then. Whether it runs within another
+        // is as StartsSettled found it.
         bool registered = within;
         if (registered)
         {

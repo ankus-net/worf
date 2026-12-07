@@ -1,4 +1,5 @@
-// Reads the traces profile.cs writes: for each, the CPU samples of the measured session's process, by module and by
+// Reads the traces profile.cs writes: for each, the CPU samples of the measured session's process, or of each session
+// a trace of profile.cs --as-test holds, by module and by
 // function, as microseconds a statement, or a row of a COPY, set against the session's batches' time untraced and
 // traced, and for each form, each side's sessions averaged, what the sides over a sequence in worf's database spent
 // beyond the side in the database without worf, and the managed sequence's beyond the plain one's, by module and by
@@ -42,68 +43,79 @@ for (int index = 0; index < args.Length; index++)
 Dictionary<string, (Dictionary<string, double> Modules, Dictionary<string, double> Functions, double Total)> read = [];
 foreach (string etl in Directory.EnumerateFiles(traces, "*.etl").Order(StringComparer.Ordinal))
 {
-    string name = Path.GetFileNameWithoutExtension(etl);
-    string[] told = (await File.ReadAllTextAsync(Path.ChangeExtension(etl, ".txt"))).Split(' ');
-    int pid = int.Parse(told[0], CultureInfo.InvariantCulture);
-    double statements = double.Parse(told[1], CultureInfo.InvariantCulture);
-    double untraced = told.Length > 2 ? double.Parse(told[2], CultureInfo.InvariantCulture) : double.NaN;
-    double tracedBatches = told.Length > 3 ? double.Parse(told[3], CultureInfo.InvariantCulture) : double.NaN;
+    // A trace's file beside it tells its session's process, the statements or rows it ran and its batches' times, or,
+    // for one profile.cs --as-test wrote, a line for each session it traced: its process, its statements and its name.
+    string[] lines = [.. (await File.ReadAllLinesAsync(Path.ChangeExtension(etl, ".txt"))).Where(line => line.Trim().Length > 0)];
+    List<(string Name, int Pid, double Statements, double Untraced, double Traced)> sessions = [];
+    foreach (string line in lines)
+    {
+        string[] told = line.Split(' ');
+        bool named = lines.Length > 1 || (told.Length == 3 && !double.TryParse(told[2], CultureInfo.InvariantCulture, out _));
+        sessions.Add((named ? told[2] : Path.GetFileNameWithoutExtension(etl), int.Parse(told[0], CultureInfo.InvariantCulture),
+            double.Parse(told[1], CultureInfo.InvariantCulture),
+            !named && told.Length > 2 ? double.Parse(told[2], CultureInfo.InvariantCulture) : double.NaN,
+            !named && told.Length > 3 ? double.Parse(told[3], CultureInfo.InvariantCulture) : double.NaN));
+    }
+
     using ITraceProcessor trace = TraceProcessor.Create(etl, new TraceProcessorSettings { AllowLostEvents = true });
     IPendingResult<ICpuSampleDataSource> pendingSamples = trace.UseCpuSamplingData();
     IPendingResult<ISymbolDataSource> pendingSymbols = trace.UseSymbols();
     trace.Process();
     await pendingSymbols.Result.LoadSymbolsAsync(SymCachePath.Automatic, new RawSymbolPath($"{symbols};srv*{Path.Join(Path.GetTempPath(), "symbols")}*https://msdl.microsoft.com/download/symbols"));
-    Dictionary<string, double> modules = [];
-    Dictionary<string, double> functions = [];
-    double total = 0;
-    foreach (ICpuSample sample in pendingSamples.Result.Samples)
+    foreach ((string name, int pid, double statements, double untraced, double tracedBatches) in sessions)
     {
-        if (sample.Process?.Id != pid)
+        Dictionary<string, double> modules = [];
+        Dictionary<string, double> functions = [];
+        double total = 0;
+        foreach (ICpuSample sample in pendingSamples.Result.Samples)
         {
-            continue;
-        }
-
-        double microseconds = (double)sample.Weight.TotalMicroseconds / statements;
-        total += microseconds;
-        string module = sample.Image?.FileName ?? "?";
-        string function = sample.TopStackFrame.Symbol?.FunctionName ?? "?";
-
-        // A frame with no symbol, as PostgreSQL's where its build wrote none, is told by the innermost function of
-        // worf's that called into it, and the kernel's work by the innermost function in the process that entered it,
-        // as a system call or a fault does.
-        bool kernel = module.EndsWith(".sys", StringComparison.OrdinalIgnoreCase) || module.Equals("ntoskrnl.exe", StringComparison.OrdinalIgnoreCase);
-        if ((function == "?" || kernel) && sample.Stack is not null)
-        {
-            foreach (Microsoft.Windows.EventTracing.Symbols.StackFrame frame in sample.Stack.Frames)
+            if (sample.Process?.Id != pid)
             {
-                string? image = frame.Image?.FileName;
-                if (kernel && image is not null && !image.EndsWith(".sys", StringComparison.OrdinalIgnoreCase) &&
-                    !image.Equals("ntoskrnl.exe", StringComparison.OrdinalIgnoreCase))
-                {
-                    function = $"{function} under {image}!{frame.Symbol?.FunctionName ?? "?"}";
-                    break;
-                }
+                continue;
+            }
 
-                if (!kernel && image is "worf.dll" && frame.Symbol?.FunctionName is { } caller)
+            double microseconds = (double)sample.Weight.TotalMicroseconds / statements;
+            total += microseconds;
+            string module = sample.Image?.FileName ?? "?";
+            string function = sample.TopStackFrame.Symbol?.FunctionName ?? "?";
+
+            // A frame with no symbol, as PostgreSQL's where its build wrote none, is told by the innermost function of
+            // worf's that called into it, and the kernel's work by the innermost function in the process that entered
+            // it, as a system call or a fault does.
+            bool kernel = module.EndsWith(".sys", StringComparison.OrdinalIgnoreCase) || module.Equals("ntoskrnl.exe", StringComparison.OrdinalIgnoreCase);
+            if ((function == "?" || kernel) && sample.Stack is not null)
+            {
+                foreach (Microsoft.Windows.EventTracing.Symbols.StackFrame frame in sample.Stack.Frames)
                 {
-                    function = $"? under {caller}";
-                    break;
+                    string? image = frame.Image?.FileName;
+                    if (kernel && image is not null && !image.EndsWith(".sys", StringComparison.OrdinalIgnoreCase) &&
+                        !image.Equals("ntoskrnl.exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        function = $"{function} under {image}!{frame.Symbol?.FunctionName ?? "?"}";
+                        break;
+                    }
+
+                    if (!kernel && image is "worf.dll" && frame.Symbol?.FunctionName is { } caller)
+                    {
+                        function = $"? under {caller}";
+                        break;
+                    }
                 }
             }
+
+            modules[module] = modules.GetValueOrDefault(module) + microseconds;
+            functions[$"{module}!{function}"] = functions.GetValueOrDefault($"{module}!{function}") + microseconds;
         }
 
-        modules[module] = modules.GetValueOrDefault(module) + microseconds;
-        functions[$"{module}!{function}"] = functions.GetValueOrDefault($"{module}!{function}") + microseconds;
-    }
-
-    read[name] = (modules, functions, total);
-    string unit = name.StartsWith("copy", StringComparison.Ordinal) ? "row" : "statement";
-    string against = double.IsNaN(untraced) ? "" : string.Create(CultureInfo.InvariantCulture,
-        $", against {untraced:F3} us untraced and {tracedBatches:F3} traced a {unit} in its batches, {total / untraced:F3} times untraced{(Math.Abs((total / untraced) - 1) > 0.05 ? ", more than 5% off: the trace measures work of its own" : "")}");
-    Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{name}: {total:F3} us a {unit} on the session's processor{against}"));
-    foreach ((string module, double spent) in modules.OrderByDescending(pair => pair.Value).Take(top))
-    {
-        Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"  {spent,8:F3} {module}"));
+        read[name] = (modules, functions, total);
+        string unit = name.StartsWith("copy", StringComparison.Ordinal) ? "row" : "statement";
+        string against = double.IsNaN(untraced) ? "" : string.Create(CultureInfo.InvariantCulture,
+            $", against {untraced:F3} us untraced and {tracedBatches:F3} traced a {unit} in its batches, {total / untraced:F3} times untraced{(Math.Abs((total / untraced) - 1) > 0.05 ? ", more than 5% off: the trace measures work of its own" : "")}");
+        Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{name}: {total:F3} us a {unit} on the session's processor{against}"));
+        foreach ((string module, double spent) in modules.OrderByDescending(pair => pair.Value).Take(top))
+        {
+            Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"  {spent,8:F3} {module}"));
+        }
     }
 }
 

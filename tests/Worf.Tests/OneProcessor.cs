@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.Numerics;
 
@@ -14,8 +15,9 @@ namespace Worf.Tests;
 /// 1.2 to 1.35 times the CPU of its twin over all its rounds, while it neither waited for a processor nor slept more,
 /// and a session put on the client's processor on purpose measured 1.1 to 1.4. Where the
 /// client's core has no other processor the process can use, the sessions run anywhere but on the client's. The
-/// threads are moved with taskset, on Linux only: on CI's Windows runners, a client held to one processor made the
-/// session it started first slower still.
+/// threads are moved with taskset on Linux, and on Windows with the processes' affinity masks, the sessions' too: a
+/// client held to one processor there with its sessions left anywhere made the session it started first slower still,
+/// as the sessions shared its processor. macOS lets no process choose its processors.
 /// </summary>
 internal sealed class OneProcessor : IAsyncDisposable
 {
@@ -39,6 +41,22 @@ internal sealed class OneProcessor : IAsyncDisposable
     /// <returns>What lets the threads go on disposal.</returns>
     public static async Task<OneProcessor> PinAsync(CancellationToken cancellationToken)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            // Windows moves a process's threads with its affinity mask, which a process sets for another of its user's.
+            using Process client = Process.GetCurrentProcess();
+            long mask = client.ProcessorAffinity;
+            int processor = Thread.GetCurrentProcessorId();
+            List<int> others = [.. Enumerable.Range(0, 64).Where(cpu => cpu != processor && (mask >> cpu & 1) != 0)];
+            if (processor >= 64 || others.Count == 0)
+            {
+                return new OneProcessor(null);
+            }
+
+            client.ProcessorAffinity = (nint)(1L << processor);
+            return new OneProcessor(mask.ToString("x", CultureInfo.InvariantCulture), processor, others);
+        }
+
         if (!OperatingSystem.IsLinux())
         {
             return new OneProcessor(null);
@@ -76,7 +94,12 @@ internal sealed class OneProcessor : IAsyncDisposable
     /// <returns>The work.</returns>
     public async Task KeepAwayAsync(int pid, CancellationToken cancellationToken)
     {
-        if (_away.Count > 0)
+        if (_away.Count > 0 && OperatingSystem.IsWindows())
+        {
+            using Process session = Process.GetProcessById(pid);
+            session.ProcessorAffinity = (nint)_away.Aggregate(0L, (mask, cpu) => mask | (1L << cpu));
+        }
+        else if (_away.Count > 0)
         {
             _ = await ProcessRunner.RunAsync("taskset", ["-p", "-c", string.Join(',', _away), pid.ToString(CultureInfo.InvariantCulture)], cancellationToken);
         }
@@ -126,7 +149,12 @@ internal sealed class OneProcessor : IAsyncDisposable
     /// <returns>The work.</returns>
     public async ValueTask DisposeAsync()
     {
-        if (_mask is not null)
+        if (_mask is not null && OperatingSystem.IsWindows())
+        {
+            using Process client = Process.GetCurrentProcess();
+            client.ProcessorAffinity = (nint)long.Parse(_mask, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+        }
+        else if (_mask is not null)
         {
             _ = await ProcessRunner.RunAsync("taskset", ["-a", "-p", _mask, Environment.ProcessId.ToString(CultureInfo.InvariantCulture)],
                 CancellationToken.None);
