@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Worf;
@@ -26,6 +27,7 @@ internal static class WorfLog
     /// </summary>
     internal static unsafe bool WritesDebug1
     {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
             int* client = s_clientLevel;

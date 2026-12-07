@@ -130,7 +130,7 @@ foreach (IGrouping<string, string> group in read.Keys.GroupBy(name => char.IsAsc
         $"{group.Key}: {sides[group.Key].Total:F3} us over {count} sessions, each {string.Join(", ", group.Select(name => read[name].Total.ToString("F3", CultureInfo.InvariantCulture)))}"));
 }
 
-foreach (string form in sides.Keys.Select(name => name[..name.IndexOf('-', StringComparison.Ordinal)]).Distinct())
+foreach (string form in sides.Keys.Select(name => name[..name.LastIndexOf('-')]).Distinct())
 {
     foreach ((string side, string against) in new[] { ("managed", "bare"), ("plain", "bare"), ("managed", "plain") })
     {
@@ -141,7 +141,7 @@ foreach (string form in sides.Keys.Select(name => name[..name.IndexOf('-', Strin
         }
 
         Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"{form}, {side} beyond {against}: {measured.Total - other.Total:F3} us a {(form == "copy" ? "row" : "statement")}"));
+            $"{form}, {side} beyond {against}: {measured.Total - other.Total:F3} us a {(form.StartsWith("copy", StringComparison.Ordinal) ? "row" : "statement")}"));
         foreach ((string module, double spent) in measured.Modules.Keys.Union(other.Modules.Keys)
             .Select(key => (key, measured.Modules.GetValueOrDefault(key) - other.Modules.GetValueOrDefault(key)))
             .Where(pair => Math.Abs(pair.Item2) >= 0.05).OrderByDescending(pair => pair.Item2))

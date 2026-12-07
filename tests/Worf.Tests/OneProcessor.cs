@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Numerics;
+using System.Runtime.InteropServices;
 
 namespace Worf.Tests;
 
@@ -19,7 +20,7 @@ namespace Worf.Tests;
 /// client held to one processor there with its sessions left anywhere made the session it started first slower still,
 /// as the sessions shared its processor. macOS lets no process choose its processors.
 /// </summary>
-internal sealed class OneProcessor : IAsyncDisposable
+internal sealed partial class OneProcessor : IAsyncDisposable
 {
     // The process's affinity mask before, to put back, or null if its threads weren't moved, the processor they were
     // moved to, and those the measured sessions run on.
@@ -47,7 +48,9 @@ internal sealed class OneProcessor : IAsyncDisposable
             using Process client = Process.GetCurrentProcess();
             long mask = client.ProcessorAffinity;
             int processor = Thread.GetCurrentProcessorId();
-            List<int> others = [.. Enumerable.Range(0, 64).Where(cpu => cpu != processor && (mask >> cpu & 1) != 0)];
+            long core = CoreOf(processor);
+            List<int> others = [.. Enumerable.Range(0, 64).Where(cpu => (core >> cpu & 1) == 0 && (mask >> cpu & 1) != 0)];
+            others = others.Count > 0 ? others : [.. Enumerable.Range(0, 64).Where(cpu => cpu != processor && (mask >> cpu & 1) != 0)];
             if (processor >= 64 || others.Count == 0)
             {
                 return new OneProcessor(null);
@@ -147,6 +150,45 @@ internal sealed class OneProcessor : IAsyncDisposable
     /// Lets the test process's threads run where they could before.
     /// </summary>
     /// <returns>The work.</returns>
+    // The processors of a processor's core on Windows, as GetLogicalProcessorInformationEx lists the cores of the
+    // processor group the process runs in, or the processor alone where it can't tell: a session on the client's
+    // core's other processor ran its rounds at two speeds, 45 and 70 million cycles, as the client read its rows.
+    private static long CoreOf(int processor)
+    {
+        const int RelationProcessorCore = 0;
+        int size = 0;
+        _ = GetLogicalProcessorInformationEx(RelationProcessorCore, 0, ref size);
+        nint buffer = Marshal.AllocHGlobal(Math.Max(size, 1));
+        try
+        {
+            if (!GetLogicalProcessorInformationEx(RelationProcessorCore, buffer, ref size))
+            {
+                return 1L << processor;
+            }
+
+            // Each entry is its relation, its size, and a processor relationship whose first group mask, at 32 bytes in,
+            // holds the core's processors of its group.
+            for (int at = 0; at < size; at += Marshal.ReadInt32(buffer, at + 4))
+            {
+                long processors = Marshal.ReadInt64(buffer, at + 32);
+                if ((processors >> processor & 1) != 0)
+                {
+                    return processors;
+                }
+            }
+
+            return 1L << processor;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetLogicalProcessorInformationEx(int relationship, nint buffer, ref int length);
+
     public async ValueTask DisposeAsync()
     {
         if (_mask is not null && OperatingSystem.IsWindows())

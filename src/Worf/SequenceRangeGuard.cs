@@ -311,7 +311,11 @@ internal static partial class SequenceRangeGuard
     // Whether the backend keeps nothing that it lets go after IdleTransactions transactions that don't need it, so that it
     // needn't count them: it counts from the transaction that first keeps something, as a condition's or a relation's use
     // notes the count then. Counting each transaction cost SELECT 1 96 instructions and the new-text INSERT 233.
-    private static bool KeepsNothingToLetGo => s_conditions.Count == 0 && !Worf.HoldsReadRelations;
+    private static bool KeepsNothingToLetGo
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => s_conditions.Count == 0 && !Worf.HoldsReadRelations;
+    }
 
     // Counts the transactions statements start in, as one starts outside any other, and lets go of what the backend
     // keeps for statements that haven't needed it for a while: the conditions built for tables' rows, and PostgreSQL's
@@ -2368,21 +2372,22 @@ internal static partial class SequenceRangeGuard
     /// </summary>
     internal static bool FollowsAny
     {
-        get
+        // The test of the list inline, where each statement asks: a call for it cost every statement of Windows' profile
+        // 100 ns, in instruction cache misses of a library the size of worf's.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => s_followed.Count != 0 && FollowsAnyFollowed();
+    }
+
+    // Whether the guard follows a statement that hasn't ended, where it has noted one, in this transaction.
+    private static bool FollowsAnyFollowed()
+    {
+        if (s_followedIn != Lxid())
         {
-            if (s_followed.Count == 0)
-            {
-                return false;
-            }
-
-            if (s_followedIn != Lxid())
-            {
-                s_followed.Clear();
-                return false;
-            }
-
-            return true;
+            s_followed.Clear();
+            return false;
         }
+
+        return true;
     }
 
     /// <summary>
@@ -3343,7 +3348,11 @@ internal static partial class SequenceRangeGuard
     /// Gets a value indicating whether a statement or COPY under way routes rows that take their defaults to
     /// partitions, whose copies of the guard's trigger are to be skipped as they're made.
     /// </summary>
-    internal static bool RoutesDefaults => s_routing.Count > 0 || s_copyRouting.State != 0;
+    internal static bool RoutesDefaults
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => s_routing.Count > 0 || s_copyRouting.State != 0;
+    }
 
     /// <summary>
     /// Has the partitions that the statements and COPY routing rows that take their defaults have opened so far skip

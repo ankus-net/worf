@@ -15,7 +15,7 @@
 //
 // With --as-test it runs the SELECT nextval and the INSERT as StatementsThatDraw and InsertsWithTheirValues measure them
 // instead: three new sessions a side, opened at once, each settled and without JIT, the client's threads on one
-// processor and the sessions' kept off it, and 12 rounds of 500 statements, each in the next session of each side, the
+// processor and the sessions' kept off its core, and 12 rounds of 500 statements, each in the next session of each side, the
 // sides' order reversed each round, the first three warming the sessions up; each round's cycles of the session's
 // process, as QueryProcessCycleTime gives them, and of each of its threads, and the medians of the measured rounds'
 // ratios to the side without worf, as the tests count them. The nine measured rounds then run again traced, in one
@@ -192,13 +192,14 @@ async Task<int> AsTestAsync()
     using Process client = Process.GetCurrentProcess();
     long allowed = OperatingSystem.IsWindows() ? client.ProcessorAffinity : 0;
     int processor = Thread.GetCurrentProcessorId();
-    long away = allowed & ~(1L << processor);
+    long away = allowed & ~CoreOf(processor);
+    away = away != 0 ? away : allowed & ~(1L << processor);
     if (OperatingSystem.IsWindows() && away != 0)
     {
         client.ProcessorAffinity = (nint)(1L << processor);
     }
 
-    Console.WriteLine(away != 0 ? $"the client runs on processor {processor}, the sessions on the others" : "the client's threads run where the system puts them");
+    Console.WriteLine(away != 0 ? $"the client runs on processor {processor}, the sessions on those outside its core, mask {away:x}" : "the client's threads run where the system puts them");
     foreach ((string form, string statement) in forms.Where(form => form.Name != "copy"))
     {
         List<NpgsqlConnection>[] sessions = [.. sides.Select(_ => new List<NpgsqlConnection>())];
@@ -264,7 +265,7 @@ async Task<int> AsTestAsync()
                 {
                     _ = Run("wpr", $"-stop \"{name}.etl\"");
                     await File.WriteAllLinesAsync($"{name}.txt", sides.SelectMany((side, at) => sessions[at].Select((session, number) =>
-                        string.Create(CultureInfo.InvariantCulture, $"{session.ProcessID} {MeasuredRounds / Sessions * PerBatch} {form}-{side.Name}-{number}"))));
+                        string.Create(CultureInfo.InvariantCulture, $"{session.ProcessID} {MeasuredRounds / Sessions * PerBatch} {form}-astest-{side.Name}-{number}"))));
                 }
 
                 Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
@@ -349,6 +350,42 @@ static Dictionary<int, (int Place, long Cycles)> ThreadCycles(int pid)
     return threads;
 }
 
+// The processors of a processor's core on Windows, as GetLogicalProcessorInformationEx lists them, or the processor
+// alone where it can't tell.
+static long CoreOf(int processor)
+{
+    if (!OperatingSystem.IsWindows())
+    {
+        return 1L << processor;
+    }
+
+    int size = 0;
+    _ = NativeCalls.GetLogicalProcessorInformationEx(0, 0, ref size);
+    nint buffer = Marshal.AllocHGlobal(Math.Max(size, 1));
+    try
+    {
+        if (!NativeCalls.GetLogicalProcessorInformationEx(0, buffer, ref size))
+        {
+            return 1L << processor;
+        }
+
+        for (int at = 0; at < size; at += Marshal.ReadInt32(buffer, at + 4))
+        {
+            long processors = Marshal.ReadInt64(buffer, at + 32);
+            if ((processors >> processor & 1) != 0)
+            {
+                return processors;
+            }
+        }
+
+        return 1L << processor;
+    }
+    finally
+    {
+        Marshal.FreeHGlobal(buffer);
+    }
+}
+
 // Runs a program and gives its exit code.
 static int Run(string program, string arguments)
 {
@@ -374,4 +411,8 @@ internal static partial class NativeCalls
     [LibraryImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool CloseHandle(nint handle);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool GetLogicalProcessorInformationEx(int relationship, nint buffer, ref int length);
 }
