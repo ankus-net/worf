@@ -129,15 +129,9 @@ internal sealed class CallgrindServer : IAsyncDisposable
     /// <returns>The work.</returns>
     public async ValueTask DisposeAsync()
     {
-        try
-        {
-            await _node.StopAsync("fast", CancellationToken.None);
-            await _node.StartServerAsync(CancellationToken.None);
-        }
-        finally
-        {
-            _counts.Dispose();
-        }
+        using TemporaryDirectory counts = _counts;
+        await _node.StopAsync("fast", CancellationToken.None);
+        await _node.StartServerAsync(CancellationToken.None);
     }
 
     // The functions of PostgreSQL's builds with assertions that check and scribble on memory, which a build without
