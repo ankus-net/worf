@@ -149,6 +149,14 @@ internal sealed class CallgrindServer : IAsyncDisposable
         "randomize_mem", "wipe_mem", "AllocSetCheck", "GenerationCheck", "SlabCheck", "BumpCheck", "MemoryContextCheck",
     ];
 
+    // A function's name without the level callgrind gives a call of it within itself, as MemoryContextCheck'2, which
+    // checks a context's children before PostgreSQL 17.
+    private static string Unrecursed(string function)
+    {
+        int level = function.IndexOf('\'', StringComparison.Ordinal);
+        return level < 0 ? function : function[..level];
+    }
+
     // Whether a call is one a build with assertions makes to scribble on memory it frees: wipe_mem, inlined into the
     // memory contexts' functions, fills a freed chunk with memset, a 30 MB one in one session and not its twin, which
     // a build without assertions doesn't.
@@ -195,12 +203,12 @@ internal sealed class CallgrindServer : IAsyncDisposable
                 }
                 else if (ownFunction)
                 {
-                    function = names.GetValueOrDefault(id, id);
+                    function = Unrecursed(names.GetValueOrDefault(id, id));
                     checking = s_checking.Contains(function);
                 }
                 else if (line[1] == 'f')
                 {
-                    string callee = names.GetValueOrDefault(id, id);
+                    string callee = Unrecursed(names.GetValueOrDefault(id, id));
                     callsChecking = s_checking.Contains(callee);
                     wipes = Wipes(function, callee);
                 }
