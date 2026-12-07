@@ -6590,9 +6590,14 @@ internal static partial class SequenceRangeGuard
 
     // Whether a kind of step always goes on to the step after it, and holds no place of another step: those that
     // fetch, read and assign columns, constants and parameters, call functions, test for nulls and truth, compare,
-    // and step an aggregate's transition.
+    // and step an aggregate's transition, and those that call a container's subscripting function. Where the server's
+    // interpreter jumps by its labels' addresses, a compiler may give two kinds whose work is the same one label, and
+    // PostgreSQL then tells either kind for it: clang gives a PL/pgSQL variable's PARAM_CALLBACK the label of
+    // SBSREF_OLD, ASSIGN and FETCH, on macOS for PostgreSQL 16, 18 and 19, so a loop's INSERT of its variable was told
+    // to hold a step the guard couldn't put steps beside, and went by nothing kept (round 50's macOS loops).
     private static bool GoesOn(ExprEvalOp kind)
         => kind is
+            ExprEvalOp.EEOP_SBSREF_OLD or ExprEvalOp.EEOP_SBSREF_ASSIGN or ExprEvalOp.EEOP_SBSREF_FETCH or
 #if ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17
             ExprEvalOp.EEOP_DONE or
 #else
