@@ -47,9 +47,8 @@ foreach (string etl in Directory.EnumerateFiles(traces, "*.etl").Order(StringCom
     // for one profile.cs --as-test wrote, a line for each session it traced: its process, its statements and its name.
     string[] lines = [.. (await File.ReadAllLinesAsync(Path.ChangeExtension(etl, ".txt"))).Where(line => line.Trim().Length > 0)];
     List<(string Name, int Pid, double Statements, double Untraced, double Traced)> sessions = [];
-    foreach (string line in lines)
+    foreach (string[] told in lines.Select(line => line.Split(' ')))
     {
-        string[] told = line.Split(' ');
         bool named = lines.Length > 1 || (told.Length == 3 && !double.TryParse(told[2], CultureInfo.InvariantCulture, out _));
         sessions.Add((named ? told[2] : Path.GetFileNameWithoutExtension(etl), int.Parse(told[0], CultureInfo.InvariantCulture),
             double.Parse(told[1], CultureInfo.InvariantCulture),
