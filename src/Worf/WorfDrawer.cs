@@ -31,21 +31,16 @@ internal struct WorfDrawer
     public long Promised;
 
     /// <summary>
-    /// The values the sequence's shared pool holds back: the draws it may still give, and those it gave since it was
-    /// filled before, which statements may still be taking.
+    /// The values the sequence's shared pool holds back, as it was last filled: the draws it may still give, and those
+    /// it gave that were out then, taken and not yet drawn or given back, which the draws made since leave counted until
+    /// the pool is filled again.
     /// </summary>
     public long Pooled;
 
     /// <summary>
-    /// The draws the pool gave before it was last filled, which <see cref="Pooled"/> counts.
+    /// The draws the pool had out as it was last filled, which <see cref="Pooled"/> counts.
     /// </summary>
     public long PoolGave;
-
-    /// <summary>
-    /// The start of the active block the pool was last filled from: once the sequence has switched to another, the
-    /// pool's promise holds none of it back.
-    /// </summary>
-    public long PoolLo;
 
     /// <summary>
     /// The number of statements that wait for the switch from the active block that <see cref="WaitingFor"/> starts.

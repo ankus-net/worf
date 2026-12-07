@@ -18,39 +18,55 @@ internal static class WorfLog
     /// <summary>
     /// Gets whether a message at DEBUG1 would be written, to the server's log or the client, read from PostgreSQL's
     /// log_min_messages and client_min_messages themselves, as is_log_level_output and elog's client check read them:
-    /// the guard notes which way each statement went only then, as the cost tests read, so that the notes cost a
-    /// statement that isn't noted two loads and a compare. A call of message_level_is_interesting cost it 73
-    /// instructions. PostgreSQL 19 keeps a level for each kind of process, read at this one's.
+    /// the guard notes which way each statement went only then, as the cost tests read, checking once a statement, so
+    /// that the notes cost a statement that isn't noted the loads of the two levels and their compares. A call of
+    /// message_level_is_interesting cost it 73 instructions, and a check for each note, with the levels' addresses read
+    /// behind a flag of their own, 20 each (3705). PostgreSQL 19 keeps a level for each kind of process, read at this
+    /// one's, which a backend knows only once it runs, so the addresses are read at the first check.
     /// </summary>
     internal static unsafe bool WritesDebug1
     {
         get
         {
-            if (!s_levelsRead)
+            int* client = s_clientLevel;
+            if (client is null)
             {
                 ReadLevels();
+                client = s_clientLevel;
             }
 
-            return (s_logLevel is not null && *s_logLevel <= Debug1Level) || (s_clientLevel is not null && *s_clientLevel <= Debug1Level);
+            return *client <= Debug1Level || *s_logLevel <= Debug1Level;
         }
     }
 
     // DEBUG1 from utils/elog.h, the same on every version.
     private const int Debug1Level = 14;
 
+    // The levels' addresses, or that of a level no message is below where the server doesn't export one.
     private static unsafe int* s_logLevel;
     private static unsafe int* s_clientLevel;
-    private static bool s_levelsRead;
 
     private static unsafe void ReadLevels()
     {
         nint program = NativeLibrary.GetMainProgramHandle();
-        s_logLevel = NativeLibrary.TryGetExport(program, "log_min_messages", out nint log) ? (int*)log : null;
+        int* none = null;
+        int* Never()
+        {
+            if (none is null)
+            {
+                none = (int*)NativeMemory.Alloc(sizeof(int));
+                *none = int.MaxValue;
+            }
+
+            return none;
+        }
+
+        int* log = NativeLibrary.TryGetExport(program, "log_min_messages", out nint logAddress) ? (int*)logAddress : null;
 #if ANKUS_PG19
-        s_logLevel = s_logLevel is null || !NativeLibrary.TryGetExport(program, "MyBackendType", out nint kind) ? null : s_logLevel + *(int*)kind;
+        log = log is null || !NativeLibrary.TryGetExport(program, "MyBackendType", out nint kind) ? null : log + *(int*)kind;
 #endif
-        s_clientLevel = NativeLibrary.TryGetExport(program, "client_min_messages", out nint client) ? (int*)client : null;
-        s_levelsRead = true;
+        s_logLevel = log is null ? Never() : log;
+        s_clientLevel = NativeLibrary.TryGetExport(program, "client_min_messages", out nint client) ? (int*)client : Never();
     }
 
     /// <summary>

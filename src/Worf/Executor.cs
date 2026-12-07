@@ -1280,6 +1280,7 @@ internal static unsafe partial class Executor
         // the walk that would follow it anyway.
         if (!SequenceRangeGuard.FollowsAny && !SequenceRangeGuard.KeptPlan(queryDesc) && SequenceRangeGuard.Unfollowed(queryDesc, eflags))
         {
+            SequenceRangeGuard.NoteWalked();
             StartUnfollowed(queryDesc, eflags);
             return;
         }
@@ -1394,6 +1395,11 @@ internal static unsafe partial class Executor
 
         bool started = false;
         bool hidden = settled && SequenceRangeGuard.HideGuards(queryDesc);
+        if (settled)
+        {
+            SequenceRangeGuard.NoteSettled(hidden);
+        }
+
         try
         {
             if (settled && SequenceRangeGuard.CallsNoUserFunction(queryDesc))

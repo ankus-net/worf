@@ -1655,6 +1655,7 @@ internal static partial class SequenceRangeGuard
     internal static unsafe bool Unfollowed(QueryDesc* queryDesc, int eflags)
     {
         const int ExplainOnly = 0x0001;
+        s_walked = false;
         PlannedStmt* planned = queryDesc->plannedstmt;
         if (planned is null || (eflags & ExplainOnly) != 0 || planned->hasModifyingCTE || Worf.InOwnSql ||
             planned->commandType is not (CmdType.CMD_SELECT or CmdType.CMD_INSERT or CmdType.CMD_UPDATE or CmdType.CMD_DELETE))
@@ -1679,7 +1680,7 @@ internal static partial class SequenceRangeGuard
         // A SELECT of values alone, as SELECT 1, reads only its one node's targets.
         UnfollowedCalls = false;
         s_returning = false;
-        NoteWay(WalkedPlan);
+        s_walked = true;
         Plan* top = planned->planTree;
         if (top is not null && top->type == NodeTag.T_Result && planned->subplans is null && top->lefttree is null && top->qual is null &&
             top->initPlan is null && ((Result*)top)->resconstantqual is null && planned->commandType == CmdType.CMD_SELECT)
@@ -4222,7 +4223,6 @@ internal static partial class SequenceRangeGuard
         s_hiddenTriggers = (nint)table->trigdesc;
         s_hiddenGone = false;
         table->trigdesc = null;
-        NoteWay(HidTriggers);
         return true;
     }
 
@@ -7691,7 +7691,7 @@ internal static partial class SequenceRangeGuard
         if (!within && kept.ReadyAt == (s_version, s_localVersion))
         {
             s_settledStarting = ((nint)queryDesc, kept);
-            NoteWay(found);
+            s_way = found;
             return true;
         }
 
@@ -7702,7 +7702,7 @@ internal static partial class SequenceRangeGuard
         if (within && kept.ReadyWithin == (run, s_version, s_localVersion, s_withinChanges))
         {
             s_settledStarting = ((nint)queryDesc, kept);
-            NoteWay(found);
+            s_way = found;
             return true;
         }
 
@@ -7750,7 +7750,7 @@ internal static partial class SequenceRangeGuard
         }
 
         s_settledStarting = ((nint)queryDesc, kept);
-        NoteWay(found);
+        s_way = found;
         return true;
     }
 
@@ -7764,15 +7764,39 @@ internal static partial class SequenceRangeGuard
     private const string HidTriggers = "hid a table's triggers as a statement the guard kept started";
     private const string WalkedPlan = "walked a statement's plan to leave it alone";
 
+    // The way a statement that goes by what the guard kept of it was found, which its start notes, and whether
+    // Unfollowed's walk of a statement's plan started, which the walk sets and the start of a statement's walk clears.
+    private static string s_way = FoundByPlan;
+    private static bool s_walked;
+
     /// <summary>
-    /// Notes which way a statement went, where the server writes messages at DEBUG1.
+    /// Notes, where the server writes messages at DEBUG1, how a statement that goes by what the guard kept of it was
+    /// found, and whether its table's triggers were hidden as it started: the one check of the log levels the statement
+    /// makes. Each note's own check cost a new-text INSERT 60 instructions (3705).
     /// </summary>
-    /// <param name="way">The note.</param>
-    internal static void NoteWay(string way)
+    /// <param name="hid">Whether the triggers were hidden.</param>
+    internal static void NoteSettled(bool hid)
     {
         if (WorfLog.WritesDebug1)
         {
-            WorfLog.Debug1(way);
+            WorfLog.Debug1(s_way);
+            if (hid)
+            {
+                WorfLog.Debug1(HidTriggers);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Notes, where the server writes messages at DEBUG1, that a statement was left alone after a walk of its plan:
+    /// one that Unfollowed leaves alone before its walk starts, as on a standby, isn't noted, nor is one whose walk
+    /// finds it should be followed, which its start notes as followed (3705).
+    /// </summary>
+    internal static void NoteWalked()
+    {
+        if (s_walked && WorfLog.WritesDebug1)
+        {
+            WorfLog.Debug1(WalkedPlan);
         }
     }
 
@@ -7781,8 +7805,13 @@ internal static partial class SequenceRangeGuard
     /// </summary>
     internal static void NoteFollowedInFull()
     {
-        NoteWay(FollowedInFull);
-        if (WorfLog.WritesDebug1 && s_entriesGone != s_entriesGoneNoted)
+        if (!WorfLog.WritesDebug1)
+        {
+            return;
+        }
+
+        WorfLog.Debug1(FollowedInFull);
+        if (s_entriesGone != s_entriesGoneNoted)
         {
             s_entriesGoneNoted = s_entriesGone;
             WorfLog.Debug1($"entries the guard kept that went with their plans' memory: {s_entriesGone}");
@@ -8117,7 +8146,7 @@ internal static partial class SequenceRangeGuard
         {
             WorfDrawBracket* bracket = (WorfDrawBracket*)held;
             SettleBracket(bracket);
-            KeepPooled(bracket);
+            GiveBack(bracket);
             s_freeBrackets.Push(held);
         }
 
@@ -8249,24 +8278,22 @@ internal static partial class SequenceRangeGuard
     private static nint s_soleKey;
     private static readonly List<nint> s_soleBrackets = [];
 
-    // The draws this backend's brackets took from each sequence's pool and didn't draw, for its next statements' to
-    // draw while the pool isn't filled again: the pool, how often it had been emptied to be filled when they were
-    // taken, and the count of changes to the blocks read then.
-    private static readonly Dictionary<uint, (nint Pool, long Draws, long Fills, long Changes)> s_heldDraws = [];
-
-    // Keeps the draws a bracket took from its sequence's pool and didn't draw, as its statement ends.
-    private static unsafe void KeepPooled(WorfDrawBracket* bracket)
+    // Gives the draws a bracket took from its sequence's pool back, once those it drew are made, as its statement ends
+    // or it takes again, and those it didn't draw with them: the pool counts them out no more. A backend that idles kept
+    // a statement's draws held back when they stayed out for its next statements.
+    private static unsafe void GiveBack(WorfDrawBracket* bracket)
     {
-        if (bracket->Pooled > 0 && bracket->PoolChanges == s_changesRead && Volatile.Read(ref ((long*)bracket->Pool)[WorfDrawPools.Fills]) == bracket->PoolFills)
+        if (bracket->PoolOut > 0)
         {
-            ref (nint Pool, long Draws, long Fills, long Changes) held = ref CollectionsMarshal.GetValueRefOrAddDefault(s_heldDraws, bracket->Seqoid, out bool kept);
-            held = kept && held.Pool == bracket->Pool && held.Fills == bracket->PoolFills && held.Changes == bracket->PoolChanges
-                ? held with { Draws = held.Draws + bracket->Pooled }
-                : (bracket->Pool, bracket->Pooled, bracket->PoolFills, bracket->PoolChanges);
+            GiveBack((long*)bracket->Pool, bracket->PoolOut);
         }
 
+        bracket->PoolOut = 0;
         bracket->Pooled = 0;
     }
+
+    // Gives draws taken from a pool back, drawn or not: the pool counts them out no more.
+    private static unsafe void GiveBack(long* pool, long draws) => _ = Interlocked.Add(ref pool[WorfDrawPools.Draws], -(draws << WorfDrawPools.OutShift));
 
     // Counts the draws a bracket took of those it had taken ahead, and gives the rest back.
     private static unsafe void SettleBracket(WorfDrawBracket* bracket)
@@ -8379,10 +8406,9 @@ internal static partial class SequenceRangeGuard
     }
 
     // Whether a bracketed draw may go on at once with one of the draws its bracket took from the sequence's pool: as
-    // DrawsBracketed, while the pool hasn't been emptied to be filled again since they were taken, which counted them
-    // in the promise it holds until the fill after, and this backend has read no change to the blocks. The draws are
-    // let go otherwise. A fill doesn't wait for the draws under way, which the next fill's promise counts, as it
-    // counts a draw taken alone between the take and the draw; a switch does.
+    // DrawsBracketed, while this backend has read no change to the blocks since they were taken. The pool counts them
+    // out, and its fills hold them back with its promise, until the bracket gives them back; they're given back at once
+    // otherwise.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static unsafe bool DrawsPooled(WorfDrawBracket* bracket)
     {
@@ -8391,10 +8417,10 @@ internal static partial class SequenceRangeGuard
             return false;
         }
 
-        if (Volatile.Read(ref ((long*)bracket->Pool)[WorfDrawPools.Fills]) != bracket->PoolFills || bracket->PoolChanges != s_changesRead)
+        if (bracket->PoolChanges != s_changesRead)
         {
             Volatile.Write(ref *s_fastSlot, 0);
-            bracket->Pooled = 0;
+            GiveBack(bracket);
             return false;
         }
 
@@ -8786,19 +8812,19 @@ internal static partial class SequenceRangeGuard
 
     /// <summary>
     /// Takes a draw from a sequence's shared pool, where this backend has found the pool and the pool was filled for
-    /// the blocks as this backend last read them. It runs where worf may call nothing of PostgreSQL's: it reads and
-    /// writes shared memory alone, and the draw it takes goes on only where the step that counts the draw under way
-    /// then finds no change to the blocks since this backend read them.
+    /// the blocks as this backend last read them, and gives the pool, which counts the draw out until it's given back.
+    /// It runs where worf may call nothing of PostgreSQL's: it reads and writes shared memory alone, and the draw it
+    /// takes goes on only where the step that counts the draw under way then finds no change to the blocks since this
+    /// backend read them.
     /// </summary>
-    private static unsafe bool TakeFromPool(uint seqoid) => TakeFromPool(seqoid, 1, out _, out _) == 1;
+    private static unsafe long* TakeFromPool(uint seqoid) => TakeFromPool(seqoid, 1, out long* pool) == 1 ? pool : null;
 
     // Takes up to a number of draws from a sequence's shared pool, as TakeFromPool takes one, and gives where the pool
-    // is and how often it had been emptied to be filled when they were taken. The count is read before the draws are
-    // taken, so that a fill between the two makes the draws taken stale rather than seem newer than they are.
-    private static unsafe long TakeFromPool(uint seqoid, long most, out long* pool, out long fills)
+    // is. The draws left and those out are one word, which the take changes at once, so that a fill reads the draws
+    // taken among those out.
+    private static unsafe long TakeFromPool(uint seqoid, long most, out long* pool)
     {
         pool = null;
-        fills = 0;
         if (s_pools is null || s_poolPlaces.Count == 0 || !s_poolPlaces.TryGetValue(seqoid, out int place))
         {
             return 0;
@@ -8811,39 +8837,40 @@ internal static partial class SequenceRangeGuard
             return 0;
         }
 
-        long filled = Volatile.Read(ref entry[WorfDrawPools.Fills]);
-        long left = Volatile.Read(ref entry[WorfDrawPools.Draws]);
-        while (left > 0)
+        long word = Volatile.Read(ref entry[WorfDrawPools.Draws]);
+        while ((word & PoolLeft) > 0)
         {
-            long take = Math.Min(left, most);
-            long seen = Interlocked.CompareExchange(ref entry[WorfDrawPools.Draws], left - take, left);
-            if (seen == left)
+            long take = Math.Min(word & PoolLeft, most);
+            long seen = Interlocked.CompareExchange(ref entry[WorfDrawPools.Draws], word - take + (take << WorfDrawPools.OutShift), word);
+            if (seen == word)
             {
                 // A pool that was emptied and filled again, for another sequence or for blocks read since, between
-                // the reads above and the draws taken gives nothing, and the draws taken are lost, which holds back
-                // values more and none less.
+                // the reads above and the draws taken gives nothing, and the draws taken go back.
                 if (Volatile.Read(ref entry[WorfDrawPools.Key]) != key || Volatile.Read(ref entry[WorfDrawPools.Epoch]) != s_changesRead)
                 {
+                    GiveBack(entry, take);
                     return 0;
                 }
 
                 pool = entry;
-                fills = filled;
                 return take;
             }
 
-            left = seen;
+            word = seen;
         }
 
         return 0;
     }
 
+    // The bits of a pool's word of draws that hold those it has left.
+    private const long PoolLeft = (1L << WorfDrawPools.OutShift) - 1;
+
     // The most draws a bracket takes from its sequence's pool at once. It takes one at first, and twice as many each
     // time after, so that a statement that draws once takes one.
     private const long PoolTake = 16;
 
-    // Takes draws for a bracket from those this backend's statements took from the sequence's pool and didn't draw,
-    // or else from the pool, where the bracket has none left.
+    // Takes draws for a bracket from its sequence's pool, where the bracket has none left, giving back those it took
+    // before, which it has drawn.
     private static unsafe bool TakeFromPool(WorfDrawBracket* bracket)
     {
         if (bracket->Pooled > 0)
@@ -8851,22 +8878,16 @@ internal static partial class SequenceRangeGuard
             return false;
         }
 
-        if (s_heldDraws.Count > 0 && s_heldDraws.Remove(bracket->Seqoid, out (nint Pool, long Draws, long Fills, long Changes) held) &&
-            held.Changes == s_changesRead && Volatile.Read(ref ((long*)held.Pool)[WorfDrawPools.Fills]) == held.Fills)
-        {
-            (bracket->Pool, bracket->Pooled, bracket->PoolFills, bracket->PoolChanges) = held;
-            return true;
-        }
-
+        GiveBack(bracket);
         long most = Math.Max(bracket->PoolTake, 1);
-        long taken = TakeFromPool(bracket->Seqoid, most, out long* pool, out long fills);
+        long taken = TakeFromPool(bracket->Seqoid, most, out long* pool);
         if (taken < 1)
         {
             return false;
         }
 
         bracket->PoolTake = Math.Min(most * 2, PoolTake);
-        (bracket->Pool, bracket->Pooled, bracket->PoolFills, bracket->PoolChanges) = ((nint)pool, taken, fills, s_changesRead);
+        (bracket->Pool, bracket->Pooled, bracket->PoolOut, bracket->PoolChanges) = ((nint)pool, taken, taken, s_changesRead);
         return true;
     }
 
@@ -8921,7 +8942,7 @@ internal static partial class SequenceRangeGuard
         {
             long* pool = s_pools + (place * WorfDrawPools.EntryLongs);
             if (Volatile.Read(ref pool[WorfDrawPools.Key]) == PoolKey(DatabaseId(), seqoid) && Volatile.Read(ref pool[WorfDrawPools.Epoch]) == s_changesRead &&
-                Volatile.Read(ref pool[WorfDrawPools.Draws]) > 0)
+                (Volatile.Read(ref pool[WorfDrawPools.Draws]) & PoolLeft) > 0)
             {
                 return;
             }
@@ -8958,7 +8979,7 @@ internal static partial class SequenceRangeGuard
         decimal step = Step(seqoid);
         decimal tail = ((decimal)hi - lo) / 20;
         decimal left = (sequence.Ascending ? hi - tail - position : position - lo - tail) / step;
-        left -= drawer.Promised + Math.Max(Pooled(seqoid, drawer) - own, 0) + drawer.Statements;
+        left -= drawer.Promised + Math.Max(Pooled(drawer) - own, 0) + drawer.Statements;
         decimal most = Math.Min(PoolDraws, Math.Max(((decimal)hi - lo) / step / 20, 1));
         return (left <= 0 ? 0 : (long)Math.Min(left / 2, most), position);
     }
@@ -9023,16 +9044,20 @@ internal static partial class SequenceRangeGuard
                 return -1;
             }
 
-            // The draws the pool gave since it was filled are counted until it is filled again, as a statement that
-            // took one may still be drawing it; a pool another sequence's was gave none of this one's.
-            long left = Math.Max(Interlocked.Exchange(ref pool[WorfDrawPools.Draws], 0), 0);
-            _ = Interlocked.Increment(ref pool[WorfDrawPools.Fills]);
-            long gave = Volatile.Read(ref pool[WorfDrawPools.Key]) == key && drawer.PoolLo == ActiveLo(seqoid) ? Math.Max(drawer.Pooled - drawer.PoolGave - left, 0) : 0;
+            // The draws the pool gave that are out, taken and not yet drawn or given back, are held back until they
+            // are, however often it's filled meanwhile and from whichever block they're drawn: a fill that counted only
+            // those taken since the fill before let a PL/pgSQL expression's draw, taken as it started and made as it
+            // first ran, go at the second fill, and six sessions ran its block out under it (3704). The draws left
+            // go, in the same change of the word that reads those out; a pool another sequence's was has none out.
+            if (Volatile.Read(ref pool[WorfDrawPools.Key]) != key)
+            {
+                ResetPool(place, key);
+            }
+
+            long gave = OutOf(EmptyPool(pool));
             Volatile.Write(ref pool[WorfDrawPools.Filling], stamp);
-            Volatile.Write(ref pool[WorfDrawPools.Key], key);
             Volatile.Write(ref pool[WorfDrawPools.Epoch], changes);
             Repool(ref drawer, gave, gave + Math.Max(room, 0));
-            drawer.PoolLo = ActiveLo(seqoid) ?? 0;
         }
         else
         {
@@ -9041,8 +9066,9 @@ internal static partial class SequenceRangeGuard
                 return -1;
             }
 
+            // The pool has no draws left since the fill emptied it, so they're added to those out as they are now.
             Repool(ref drawer, drawer.PoolGave, drawer.PoolGave + Math.Max(room, 0));
-            Volatile.Write(ref pool[WorfDrawPools.Draws], Math.Max(room, 0));
+            _ = Interlocked.Add(ref pool[WorfDrawPools.Draws], Math.Max(room, 0));
             Volatile.Write(ref pool[WorfDrawPools.Filling], 0);
         }
 
@@ -9064,16 +9090,43 @@ internal static partial class SequenceRangeGuard
         drawer.Pooled = pooled;
     }
 
-    // Empties the pool at a place in the shared table, for the sequence a key names.
+    // Empties the pool at a place in the shared table, for the sequence a key names, with none out: the entry was
+    // free, which no entry is while its promise counts draws out.
     private static unsafe void ResetPool(int place, long key)
     {
         long* pool = Pools() + (place * WorfDrawPools.EntryLongs);
         _ = Interlocked.Exchange(ref pool[WorfDrawPools.Draws], 0);
-        _ = Interlocked.Increment(ref pool[WorfDrawPools.Fills]);
         Volatile.Write(ref pool[WorfDrawPools.Epoch], 0);
         Volatile.Write(ref pool[WorfDrawPools.Filling], 0);
         Volatile.Write(ref pool[WorfDrawPools.Key], key);
     }
+
+    // Takes the draws a pool has left away, leaving those out as they are, and returns its word as it was.
+    private static unsafe long EmptyPool(long* pool)
+    {
+        long word = Volatile.Read(ref pool[WorfDrawPools.Draws]);
+        while (true)
+        {
+            long seen = Interlocked.CompareExchange(ref pool[WorfDrawPools.Draws], word & ~PoolLeft, word);
+            if (seen == word)
+            {
+                return word;
+            }
+
+            word = seen;
+        }
+    }
+
+    // Takes the draws the pool at a place in the shared table has left away, where it's the sequence's a key names,
+    // and returns those out.
+    private static unsafe long EmptyPool(int place, long key)
+    {
+        long* pool = Pools() + (place * WorfDrawPools.EntryLongs);
+        return Volatile.Read(ref pool[WorfDrawPools.Key]) == key ? OutOf(EmptyPool(pool)) : 0;
+    }
+
+    // The draws a pool's word counts out.
+    private static long OutOf(long word) => Math.Max(word >> WorfDrawPools.OutShift, 0);
 
     /// <summary>
     /// Tells the draws that hold no gate of a change to the blocks, once the counter every backend reads has moved.
@@ -9118,10 +9171,51 @@ internal static partial class SequenceRangeGuard
     internal static unsafe void DrawEnded(FmgrInfo* flinfo)
     {
         LeaveFastDraw();
+        if (s_pooledCall is not null)
+        {
+            GiveBack(s_pooledCall, 1);
+            s_pooledCall = null;
+        }
+
         if (s_handedOff == (nint)flinfo)
         {
             s_handedOff = 0;
             flinfo->fn_addr = new PGFunction((void*)s_nextval);
+        }
+    }
+
+    // The pool a call of nextval that went on at once took its draw from, which it gives back as it ends, or null.
+    private static unsafe long* s_pooledCall;
+
+    // The draws PL/pgSQL expressions took from their sequences' pools as they started, which their first runs draw
+    // under the gates their statements' scopes hold: each with the place of its scope among the scopes, which gives it
+    // back as it closes, once the expression has drawn, and the pool.
+    private static readonly List<(int Scope, nint Pool)> s_startTakes = [];
+
+    // Takes the draw a PL/pgSQL expression that starts makes first from its sequence's pool, for the scope its
+    // statement's gates are held in, the innermost.
+    private static unsafe bool TakeAsStarting(uint seqoid)
+    {
+        long* pool = TakeFromPool(seqoid);
+        if (pool is null)
+        {
+            return false;
+        }
+
+        s_startTakes.Add((s_scopes.Count - 1, (nint)pool));
+        return true;
+    }
+
+    // Gives back the draws expressions took as they started whose scopes close, from one on.
+    private static unsafe void GiveBackStartTakes(int scope)
+    {
+        for (int i = s_startTakes.Count - 1; i >= 0; i--)
+        {
+            if (s_startTakes[i].Scope >= scope)
+            {
+                GiveBack((long*)s_startTakes[i].Pool, 1);
+                s_startTakes.RemoveAt(i);
+            }
         }
     }
 
@@ -9202,21 +9296,17 @@ internal static partial class SequenceRangeGuard
                 SequenceRanges.LocalVersion == s_localVersion && (seqoid == s_snowflake || !s_sequences.ContainsKey(seqoid));
         }
 
-        // A draw with none counted for it takes one from the sequence's pool, where it has one.
-        bool pooled = false;
-        if (left < 1)
+        // A draw with none counted for it takes one from the sequence's pool, where it has one, which goes back as the
+        // call ends.
+        long* pool = left < 1 ? TakeFromPool(seqoid) : null;
+        if (left < 1 && pool is null)
         {
-            if (!TakeFromPool(seqoid))
-            {
-                return false;
-            }
-
-            pooled = true;
+            return false;
         }
 
         // The draws taken of the count are told to the shared table once there are a few, which takes its lock.
         ref (long Promised, long Drawn) promised = ref CollectionsMarshal.GetValueRefOrNullRef(s_promised, seqoid);
-        bool counted = !pooled && !Unsafe.IsNullRef(ref promised);
+        bool counted = pool is null && !Unsafe.IsNullRef(ref promised);
         if (counted && promised.Drawn + 1 >= ReportEvery(seqoid, promised.Promised))
         {
             return false;
@@ -9232,13 +9322,19 @@ internal static partial class SequenceRangeGuard
                 s_version < 0 || SequenceRanges.LocalVersion != s_localVersion)
             {
                 MarkDrawing(-1);
+                if (pool is not null)
+                {
+                    GiveBack(pool, 1);
+                }
+
                 return false;
             }
 
             s_drawingFast = true;
         }
 
-        if (!pooled)
+        s_pooledCall = pool;
+        if (pool is null)
         {
             left--;
         }
@@ -10408,6 +10504,11 @@ internal static partial class SequenceRangeGuard
     // Forgets the scopes from one on, letting the gates they took go unless their transaction or subtransaction does.
     private static void CloseScopes(int index, bool letGo)
     {
+        if (s_startTakes.Count > 0)
+        {
+            GiveBackStartTakes(index);
+        }
+
         int first = s_scopes[index].First;
         for (int i = s_scopeGates.Count - 1; letGo && i >= first; i--)
         {
@@ -10724,15 +10825,13 @@ internal static partial class SequenceRangeGuard
         }
 
         WorfDrawer drawer = Drawer(seqoid);
-        return Math.Max(drawer.Promised - s_promised.GetValueOrDefault(seqoid).Promised, 0) + Pooled(seqoid, drawer);
+        return Math.Max(drawer.Promised - s_promised.GetValueOrDefault(seqoid).Promised, 0) + Pooled(drawer);
     }
 
-    // The values a sequence's pool holds back, as its entry in the shared table counts them: none once the sequence
-    // has switched from the block the pool was filled from, as the blocks this backend last read have it. A switch
-    // that moves the sequence waits for the transactions that called nextval, and draws from the pool after it take
-    // their values from the new block, as any draw does.
-    private static long Pooled(uint seqoid, WorfDrawer drawer)
-        => drawer.Pooled != 0 && ActiveLo(seqoid) == drawer.PoolLo ? drawer.Pooled : 0;
+    // The values a sequence's pool holds back, as its entry in the shared table counts them: those it may still give,
+    // and those out, from whichever block they're drawn, as a draw out when the sequence switched is drawn from the
+    // block switched to.
+    private static long Pooled(WorfDrawer drawer) => drawer.Pooled;
 
     // The start of a sequence's active block, as this backend last read the blocks, or null for none.
     private static long? ActiveLo(uint seqoid)
@@ -12274,7 +12373,7 @@ internal static partial class SequenceRangeGuard
         // An expression that takes its draw from a pool counts among the sequence's drawers only once it checks the
         // sequence, as a statement does: the count, which locks the shared table twice a block, cost a DO block of
         // 1,000 draws five hundredths of its time.
-        List<uint> pooled = poolable ? [.. switching.Where(TakeFromPool)] : [];
+        List<uint> pooled = poolable ? [.. switching.Where(TakeAsStarting)] : [];
         if (poolable)
         {
             CountFunction(pooled.Count == 0 ? switching : [.. switching.Except(pooled)]);
@@ -14374,12 +14473,13 @@ internal static partial class SequenceRangeGuard
                     drawer.Switching = Math.Max(drawer.Switching + switching, 0);
                     drawer.Promised = Math.Max(drawer.Promised + promised, 0);
 
-                    // A switch that starts empties the sequence's pool and lets its promise go: it waits for the draws
-                    // under way, those of the pool's that statements took among them, before it moves the sequence.
+                    // A switch that starts empties the sequence's pool, whose promise then holds back only the draws
+                    // out: those a PL/pgSQL expression took as it started, which its gate keeps the switch from moving
+                    // the sequence under, are drawn from the block switched to, and the others are given back.
                     if (switching > 0 && (drawer.Pooled != 0 || drawer.PoolGave != 0))
                     {
-                        ResetPool(i, PoolKey(dboid, seqoid));
-                        Repool(ref drawer, 0, 0);
+                        long gave = EmptyPool(i, PoolKey(dboid, seqoid));
+                        Repool(ref drawer, gave, gave);
                     }
 
                     return i;
@@ -14664,7 +14764,7 @@ internal static partial class SequenceRangeGuard
         ForgetSitesOf(aborted);
     }
 
-    private static void ForgetGates()
+    private static unsafe void ForgetGates()
     {
         s_rowsDrawing.Clear();
         if (s_gates.Count > 0)
@@ -14677,6 +14777,7 @@ internal static partial class SequenceRangeGuard
 
         s_gates.Clear();
         s_unitGates.Clear();
+        GiveBackStartTakes(0);
         s_scopes.Clear();
         s_scopeGates.Clear();
         s_statementScopes = 0;
@@ -14689,6 +14790,7 @@ internal static partial class SequenceRangeGuard
         {
             foreach (nint bracket in made)
             {
+                GiveBack((WorfDrawBracket*)bracket);
                 s_freeBrackets.Push(bracket);
             }
         }
@@ -14696,6 +14798,7 @@ internal static partial class SequenceRangeGuard
         s_brackets.Clear();
         foreach (nint bracket in s_soleBrackets)
         {
+            GiveBack((WorfDrawBracket*)bracket);
             s_freeBrackets.Push(bracket);
         }
 
@@ -15060,6 +15163,7 @@ internal static partial class SequenceRangeGuard
             }
 
             LeaveFastDraw();
+            GiveBackStartTakes(0);
             s_waitingFor.Clear();
             s_gates.Clear();
             s_unitGates.Clear();

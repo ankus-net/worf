@@ -4798,7 +4798,8 @@ public sealed partial class SequenceRangeTests
     /// <summary>
     /// In a database where worf manages no sequence, the guard leaves a statement alone without walking its plan: 50
     /// reads of a row by its key walk none there, and 50 walk 50 in worf's database, where a managed sequence may be
-    /// drawn from. The walk cost such a read 470 instructions of worf's.
+    /// drawn from. The walk cost such a read 470 instructions of worf's. 20 INSERTs that draw, each of a text of its
+    /// own, are each noted as a statement the guard followed, and none as one left alone after a walk (3705).
     /// </summary>
     /// <returns>The test.</returns>
     [TestMethod]
@@ -4822,6 +4823,15 @@ public sealed partial class SequenceRangeTests
         TestContext.WriteLine($"in worf's database the guard {managing}; where it manages no sequence it {unmanaged}");
         Assert.AreEqual(50, managing.Walked, $"the plans walked in worf's database: {managing}");
         Assert.AreEqual(0, unmanaged.Walked, $"the plans walked where worf manages no sequence: {unmanaged}");
+
+        // INSERTs of a text each, which the guard follows, by what it kept or in full, are noted as walked to be left
+        // alone no more: the walk was noted as it started, before it found the statement one to follow (3705).
+        _ = await nodeA.SafePsqlAsync(Database, "CREATE TABLE pd (id bigint DEFAULT nextval('s1'), v int)", token);
+        string inserts = string.Concat(Enumerable.Range(1, 20).Select(i => string.Create(CultureInfo.InvariantCulture, $"INSERT INTO pd (v) VALUES ({i});")));
+        WorfGuardWays inserting = await WaysAsync(nodeA, Database, inserts, token);
+        TestContext.WriteLine($"of 20 new-text INSERTs the guard {inserting}");
+        Assert.AreEqual(20, inserting.Plan + inserting.Text + inserting.Shape + inserting.Full, $"the INSERTs the guard followed: {inserting}");
+        Assert.AreEqual(0, inserting.Walked, $"the INSERTs noted as left alone after a walk: {inserting}");
     }
 
     /// <summary>
@@ -8672,6 +8682,114 @@ public sealed partial class SequenceRangeTests
         Assert.IsEmpty(failures, $"{failures.Count} failures of {draws + failures.Count} draws: {string.Join("; ", failures.Distinct().Take(3))}");
         Assert.IsGreaterThan(1000, draws, "the six sessions' draws");
         Assert.HasCount(drawn.Count, drawn.Distinct().ToList(), "the values drawn, each once");
+    }
+
+    /// <summary>
+    /// A value a PL/pgSQL expression took from its sequence's pool as it started stays held back until the expression
+    /// draws it, however often the pool is filled meanwhile (3704): an expression that waits on a lock between its take
+    /// and its draw, while another session draws a block of 20 down through the pool's fills until it waits for a
+    /// switch, which the test holds off by holding the sequence's range row, still draws a value of the block. A fill
+    /// counted only the draws taken since the fill before it, so the value dropped out of the pool's promise at the
+    /// second fill, the other session drew it, and the expression's draw failed with 2200H, as the tight loop of five
+    /// did on Windows.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [TestMethod]
+    public async Task ValuesTakenFromAPoolStayHeldBackUntilDrawn()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using TestNode nodeA = await StartNodeAsync("node_a", token);
+        _ = await nodeA.SafePsqlAsync(Database, """
+            CREATE SEQUENCE s2;
+            CREATE FUNCTION draws_after_waiting() RETURNS bigint LANGUAGE plpgsql AS $$
+            DECLARE a bigint;
+            BEGIN a := length(pg_advisory_xact_lock_shared(3704)::text) + nextval('s2'); RETURN a; END $$;
+            SELECT worf.enable_sequence_range('s2', participants := '{}', range_size := 20, max_range_size := 20);
+            """, token);
+        Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT state = 'active' AND next_lo IS NOT NULL FROM worf.sequence_ranges WHERE sequence = 's2'::regclass", token),
+            "node_a drawing from a block of s2, with the next one ready");
+        long hi = long.Parse((await nodeA.SafePsqlAsync(Database, "SELECT active_hi FROM worf.sequence_ranges WHERE sequence = 's2'::regclass", token)).Trim(),
+            CultureInfo.InvariantCulture);
+
+        // The other session's draw gives the sequence a position, which a fill needs, and the expression's session
+        // checks the sequence with a draw of its own, which fills the pool and finds where it is.
+        await using NpgsqlConnection drawing = await nodeA.OpenAsync(Database, token);
+        await using NpgsqlCommand draw = new("SELECT nextval('s2')", drawing);
+        List<long> drawn = [(long)(await draw.ExecuteScalarAsync(token))!];
+        await using NpgsqlConnection held = await nodeA.OpenAsync(Database, token);
+        await using (NpgsqlCommand first = new("SELECT nextval('s2')", held))
+        {
+            drawn.Add((long)(await first.ExecuteScalarAsync(token))!);
+        }
+
+        // The test holds the range row, which every switch locks first, and the lock the expression waits on.
+        await using NpgsqlConnection holding = await nodeA.OpenAsync(Database, token);
+        await using (NpgsqlCommand hold = new("""
+            BEGIN;
+            SELECT 1 FROM worf.sequence_range WHERE seqoid = 's2'::regclass FOR NO KEY UPDATE;
+            SELECT pg_advisory_lock(3704);
+            """, holding))
+        {
+            _ = await hold.ExecuteNonQueryAsync(token);
+        }
+
+        // The expression takes its value from the pool as it starts, and waits.
+        await using NpgsqlCommand heldDraw = new("SELECT draws_after_waiting()", held);
+        Task<object?> heldValue = heldDraw.ExecuteScalarAsync(token);
+        Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database,
+            $"SELECT wait_event = 'advisory' FROM pg_stat_activity WHERE pid = {held.ProcessID}", token), "the expression waiting between its take and its draw");
+
+        // The other session draws until it waits for the switch.
+        bool stop = false;
+        Task draws = Task.Run(async () =>
+        {
+            while (!Volatile.Read(ref stop))
+            {
+                long value = (long)(await draw.ExecuteScalarAsync(token))!;
+                lock (drawn)
+                {
+                    drawn.Add(value);
+                }
+            }
+        }, token);
+        bool waited = await nodeA.PollQueryUntilAsync(Database, $"SELECT wait_event_type = 'Extension' FROM pg_stat_activity WHERE pid = {drawing.ProcessID}", token);
+        string drawnBefore;
+        lock (drawn)
+        {
+            drawnBefore = $"{drawn.Count} values, the last {drawn[^1]}, of a block ending at {hi}";
+        }
+
+        await using (NpgsqlCommand release = new("SELECT pg_advisory_unlock(3704)", holding))
+        {
+            _ = await release.ExecuteNonQueryAsync(token);
+        }
+
+        string? failure = null;
+        long heldDrawn = 0;
+        try
+        {
+            heldDrawn = (long)(await heldValue)!;
+        }
+        catch (PostgresException failed)
+        {
+            failure = $"{failed.SqlState} {failed.MessageText}";
+        }
+
+        // The switch then goes on, and the other session draws from the next block.
+        await using (NpgsqlCommand commit = new("COMMIT", holding))
+        {
+            _ = await commit.ExecuteNonQueryAsync(token);
+        }
+
+        bool drewOn = await nodeA.PollQueryUntilAsync(Database, $"SELECT last_value > {hi} FROM s2", token);
+        Volatile.Write(ref stop, true);
+        await draws;
+        Assert.IsTrue(waited, $"the other session waiting for a switch, having drawn {drawnBefore}");
+        Assert.IsNull(failure, $"the expression's draw, after the other session drew {drawnBefore}");
+        Assert.IsLessThanOrEqualTo(hi, heldDrawn, $"the expression's value, after the other session drew {drawnBefore}");
+        Assert.IsTrue(drewOn, "the other session drawing from the next block");
+        Assert.DoesNotContain(heldDrawn, drawn, "the expression's value, which the other session didn't draw");
+        Assert.HasCount(drawn.Count, drawn.Distinct().ToList(), "the other values, each once");
     }
 
     /// <summary>

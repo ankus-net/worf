@@ -39,10 +39,10 @@ internal struct WorfDrawBracket
     public nint Pool;
 
     /// <summary>
-    /// How often the pool had been emptied to be filled again when they were taken, which it must still read for one
-    /// of them to be drawn.
+    /// The draws the bracket took from the pool and hasn't given back, those drawn among them: the pool counts them out
+    /// until the bracket takes again or its statement ends.
     /// </summary>
-    public long PoolFills;
+    public long PoolOut;
 
     /// <summary>
     /// The count of changes to the blocks this backend had read when they were taken.
