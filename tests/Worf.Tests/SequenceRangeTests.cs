@@ -6695,24 +6695,26 @@ public sealed partial class SequenceRangeTests
     }
 
     /// <summary>
-    /// The instructions worf adds to a statement stay under ceilings that #39's merge commit set, its own counts on each
-    /// version plus 3%: worf's extra instructions a statement over a database of the same server without worf, and the
-    /// instructions worf.so runs, for SELECT 1, a new-text SELECT nextval and a one-row INSERT of a new number over a
-    /// plain sequence and over a managed one, an iteration of a DO block of one-row INSERTs over a managed sequence and
-    /// a row of an INSERT ... SELECT into an identity column whose sequence is managed. Wall time can't gate worf's cost:
-    /// the hosted runners' four-processor VMs ran a new-text SELECT nextval over a managed sequence 1.12 to 1.23 times
-    /// as long as without worf where a desktop Ryzen 9950X ran the same code 1.03 to 1.08 times as long. The node's
-    /// server runs under callgrind, as CallgrindServer says: each form's 100 statements and 400, or iterations, or 1,000
-    /// rows and 4,000, in a session of each side in turn, the difference a unit's. The counts leave out what
-    /// a build with assertions, as CI's, does to check and scribble on memory, which a build without them doesn't and
-    /// which drifts by a thousand instructions a statement from one session to the next. The range worker checks the
+    /// The instructions worf adds to a statement stay under ceilings that #39's merge commit set, its own counts on
+    /// each version plus 3%: worf's extra instructions a statement over a database of the same server without worf, and
+    /// the instructions worf.so runs, for SELECT 1, a new-text SELECT nextval and a one-row INSERT of a new number over
+    /// a plain sequence and over a managed one, an iteration of a DO block of one-row INSERTs over a managed sequence
+    /// and a row of an INSERT ... SELECT into an identity column whose sequence is managed. Wall time can't gate worf's
+    /// cost: the hosted runners' four-processor VMs ran a new-text SELECT nextval over a managed sequence 1.12 to 1.23
+    /// times as long as without worf where a desktop Ryzen 9950X ran the same code 1.03 to 1.08 times as long. The
+    /// node's server runs under callgrind, as CallgrindServer says: each form's 100 statements and 400, or iterations,
+    /// or 1,000 rows and 4,000, in a session of each side in turn, the difference a unit's. The counts leave out what a
+    /// build with assertions, as CI's, does to check and scribble on memory, which a build without them doesn't and
+    /// which drifts by a thousand instructions a statement from one session to the next, and the C library's copies of
+    /// its string and memory functions, which it picks by the processor it runs on: worf's extra instructions drifted
+    /// by up to 10% between runs of one commit on CI's runners, as their processors differ. The range worker checks the
     /// sequences only every ten minutes meanwhile, so that its writes don't land in one session's count alone, and
     /// statistics aren't counted. A form over its ceilings is counted again, three times at most, before it counts as
-    /// over. Ceilings hold for the build they were counted on, as its version() and debug_assertions tell it: on another,
-    /// each form is counted twice and the counts and the ceilings they'd give are told, and the test fails in CI, so that
-    /// a change to CI's PostgreSQL has its ceilings counted again, and ends inconclusive elsewhere. The test runs alone,
-    /// as valgrind's load would slow the tests beside it. Linux alone, where valgrind runs, which CI installs, on every
-    /// version.
+    /// over. Ceilings hold for the build they were counted on, as its version() and debug_assertions tell it: on
+    /// another, each form is counted twice and the counts and the ceilings they'd give are told, and the test fails in
+    /// CI, so that a change to CI's PostgreSQL has its ceilings counted again, and ends inconclusive elsewhere. The
+    /// test runs alone, as valgrind's load would slow the tests beside it. Linux alone, where valgrind runs, which CI
+    /// installs, on every version.
     /// </summary>
     /// <returns>The test.</returns>
     [TestMethod]
@@ -6836,61 +6838,65 @@ public sealed partial class SequenceRangeTests
     // The ceilings StatementsStayUnderTheirInstructionCeilings holds each form to on each version, with the build they
     // were counted on, as the server's version() and debug_assertions tell it: #39's merge commit's own counts in CI's
     // Linux jobs plus 3%, of worf's extra instructions a unit over the database without worf and of the instructions in
-    // worf.so, the highest of three dispatched runs' two counts each (47928842150, 47933525352 and 47996124603, of the
-    // same worf as the merge commit's). The counts leave out what PostgreSQL's builds with assertions do to check memory, as
-    // CallgrindServer says, and another build counts differently: PGDG's 17.12 counted SELECT 1 at 902 extra and the
-    // managed new-text SELECT nextval at 3,974, where CI's 17 counts 866 and 3,373.
+    // worf.so, the highest count over six dispatched runs of every version and nine more of 18, of the same worf as the
+    // merge commit's (48052895572, 48052899799, 48064665987, 48064671445, 48064676379 and 48064681324; 48055684226,
+    // 48055690722, 48055696499, 48057654445, 48057659163, 48057664765, 48059973288, 48059978130 and 48059982990): CI's
+    // runners count a form's extra differently by up to 9%, the counts of most runs one value and a few others off it
+    // by 40 or more, where the instructions in worf.so hold to one. The counts leave out what PostgreSQL's builds with
+    // assertions do to check memory and the C library's copies of its string functions, as CallgrindServer says, and
+    // another build counts differently: PGDG's 17.12 counted SELECT 1 at 906 extra and the managed new-text SELECT
+    // nextval at 3,994, where CI's 17 counts 836 to 866 and 3,329 to 3,372.
     private static readonly Dictionary<int, (string Build, bool Assertions, Dictionary<string, (int Extra, int Worf)> Forms)> s_instructionCeilings = new()
     {
         [15] = ("PostgreSQL 15.20 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit", true, new()
         {
-            ["SELECT 1"] = (911, 428),
-            ["new-text SELECT nextval, plain sequence"] = (1787, 433),
-            ["new-text SELECT nextval, managed sequence"] = (4203, 611),
-            ["one-row INSERT of a new number, plain sequence"] = (2703, 696),
-            ["one-row INSERT of a new number, managed sequence"] = (4938, 874),
-            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (4114, 590),
-            ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (230, 55),
+            ["SELECT 1"] = (942, 428),
+            ["new-text SELECT nextval, plain sequence"] = (1784, 433),
+            ["new-text SELECT nextval, managed sequence"] = (4277, 611),
+            ["one-row INSERT of a new number, plain sequence"] = (2249, 696),
+            ["one-row INSERT of a new number, managed sequence"] = (4893, 874),
+            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (3976, 593),
+            ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (231, 55),
         }),
         [16] = ("PostgreSQL 16.16 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit", true, new()
         {
-            ["SELECT 1"] = (897, 428),
-            ["new-text SELECT nextval, plain sequence"] = (1662, 433),
-            ["new-text SELECT nextval, managed sequence"] = (4068, 611),
-            ["one-row INSERT of a new number, plain sequence"] = (2280, 696),
-            ["one-row INSERT of a new number, managed sequence"] = (4904, 874),
-            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (4150, 589),
+            ["SELECT 1"] = (899, 428),
+            ["new-text SELECT nextval, plain sequence"] = (1597, 433),
+            ["new-text SELECT nextval, managed sequence"] = (4093, 611),
+            ["one-row INSERT of a new number, plain sequence"] = (2249, 696),
+            ["one-row INSERT of a new number, managed sequence"] = (4966, 874),
+            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (3967, 592),
             ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (193, 55),
         }),
         [17] = ("PostgreSQL 17.12 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit", true, new()
         {
             ["SELECT 1"] = (892, 428),
             ["new-text SELECT nextval, plain sequence"] = (1588, 433),
-            ["new-text SELECT nextval, managed sequence"] = (3475, 611),
-            ["one-row INSERT of a new number, plain sequence"] = (2328, 696),
-            ["one-row INSERT of a new number, managed sequence"] = (4729, 874),
-            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (4207, 589),
-            ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (199, 55),
+            ["new-text SELECT nextval, managed sequence"] = (3474, 611),
+            ["one-row INSERT of a new number, plain sequence"] = (2087, 696),
+            ["one-row INSERT of a new number, managed sequence"] = (4772, 874),
+            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (4027, 592),
+            ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (192, 55),
         }),
         [18] = ("PostgreSQL 18.7 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit", true, new()
         {
-            ["SELECT 1"] = (877, 425),
-            ["new-text SELECT nextval, plain sequence"] = (1655, 430),
-            ["new-text SELECT nextval, managed sequence"] = (3131, 608),
-            ["one-row INSERT of a new number, plain sequence"] = (2112, 690),
-            ["one-row INSERT of a new number, managed sequence"] = (4991, 868),
-            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (4200, 586),
-            ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (207, 55),
+            ["SELECT 1"] = (879, 425),
+            ["new-text SELECT nextval, plain sequence"] = (1648, 430),
+            ["new-text SELECT nextval, managed sequence"] = (3282, 608),
+            ["one-row INSERT of a new number, plain sequence"] = (2105, 690),
+            ["one-row INSERT of a new number, managed sequence"] = (5007, 868),
+            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (4069, 589),
+            ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (225, 55),
         }),
         [19] = ("PostgreSQL 19.0 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit", true, new()
         {
-            ["SELECT 1"] = (880, 425),
+            ["SELECT 1"] = (878, 425),
             ["new-text SELECT nextval, plain sequence"] = (1821, 430),
-            ["new-text SELECT nextval, managed sequence"] = (4601, 781),
-            ["one-row INSERT of a new number, plain sequence"] = (3083, 1036),
-            ["one-row INSERT of a new number, managed sequence"] = (5393, 1266),
-            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (5276, 985),
-            ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (206, 55),
+            ["new-text SELECT nextval, managed sequence"] = (4642, 781),
+            ["one-row INSERT of a new number, plain sequence"] = (3077, 1036),
+            ["one-row INSERT of a new number, managed sequence"] = (5403, 1266),
+            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (5099, 987),
+            ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (208, 55),
         }),
     };
 

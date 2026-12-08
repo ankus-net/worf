@@ -151,6 +151,16 @@ internal sealed class CallgrindServer : IAsyncDisposable
         "randomize_mem", "wipe_mem", "AllocSetCheck", "GenerationCheck", "SlabCheck", "BumpCheck", "MemoryContextCheck",
     ];
 
+    // Whether a function is one of the C library's copies of its string and memory functions, which it picks as a
+    // process starts by the processor's features and caches, as valgrind passes them on: worf's extra instructions over
+    // the database without worf drifted by up to 10% between runs of one commit on CI's runners, in two clusters, as
+    // the runners' processors differ, where the instructions in worf.so held to one. Those copies leave the counts on
+    // both sides, as the functions above do.
+    private static bool Picked(string function)
+        => function.StartsWith("__mem", StringComparison.Ordinal) || function.StartsWith("__str", StringComparison.Ordinal) ||
+            function.StartsWith("__stp", StringComparison.Ordinal) || function.StartsWith("__rawmemchr", StringComparison.Ordinal) ||
+            function.StartsWith("__wmem", StringComparison.Ordinal) || function.StartsWith("__wcs", StringComparison.Ordinal);
+
     // A function's name without the level callgrind gives a call of it within itself, as MemoryContextCheck'2, which
     // checks a context's children before PostgreSQL 17.
     private static string Unrecursed(string function)
@@ -206,12 +216,12 @@ internal sealed class CallgrindServer : IAsyncDisposable
                 else if (ownFunction)
                 {
                     function = Unrecursed(names.GetValueOrDefault(id, id));
-                    checking = s_checking.Contains(function);
+                    checking = s_checking.Contains(function) || Picked(function);
                 }
                 else if (line[1] == 'f')
                 {
                     string callee = Unrecursed(names.GetValueOrDefault(id, id));
-                    callsChecking = s_checking.Contains(callee);
+                    callsChecking = s_checking.Contains(callee) || Picked(callee);
                     wipes = Wipes(function, callee);
                 }
             }
@@ -225,7 +235,7 @@ internal sealed class CallgrindServer : IAsyncDisposable
                 if (call)
                 {
                     call = false;
-                    total -= (checking && !callsChecking) || wipes ? cost : 0;
+                    total -= (checking || wipes) && !callsChecking ? cost : 0;
                     continue;
                 }
 
