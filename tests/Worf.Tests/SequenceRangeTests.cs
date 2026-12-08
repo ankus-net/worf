@@ -10321,18 +10321,21 @@ public sealed partial class SequenceRangeTests
             FROM worf.sequence_range_node n JOIN worf.sequence_range r ON r.seqoid = n.seqoid
             WHERE n.seqoid = 't_id_seq'::regclass AND n.node_id = {nodeBId}
             """, token)).Split('|');
-        string walLsn = await nodeB.SafePsqlAsync(Database, "SELECT pg_current_wal_lsn()", token);
+        // Each made-up call carries node_b's WAL position as node_b's own calls do, the position WAL is inserted at, read
+        // for each call, so that node_a takes it for node_b going back only when a call of node_b's own with a later one
+        // came between, and the next made-up call is answered. The position WAL is written to may be behind one node_b
+        // reported: at a page boundary, node_b reports the position past the page's header.
         string requestId = Guid.NewGuid().ToString();
-        string madeUp = $$"""
-            {"node_id": {{nodeBId}}, "node_name": "node_b", "slot": "{{bSlot}}", "sysid": "{{recorded[0]}}", "timeline": {{recorded[1]}}, "wal_lsn": "{{walLsn}}", "sequences": [
+        async Task<string> MadeUpAsync(string request) => $$"""
+            {"node_id": {{nodeBId}}, "node_name": "node_b", "slot": "{{bSlot}}", "sysid": "{{recorded[0]}}", "timeline": {{recorded[1]}},
+                "wal_lsn": "{{await nodeB.SafePsqlAsync(Database, "SELECT pg_current_wal_insert_lsn()", token)}}", "sequences": [
                 {"name": "public.t_id_seq", "owner_id": {{nodeAId}}, "epoch": {{recorded[2]}}, "range_size": {{recorded[9]}}, "max_range_size": {{recorded[10]}},
                     "distance": {{recorded[4]}}, "high_water": {{recorded[5]}}, "watermark": {{recorded[6]}}, "state": "{{recorded[3]}}", "root_start": {{recorded[11]}},
                     "root_end": {{recorded[12]}}, "holds": {{recorded[7]}}, "clock": {{recorded[8]}}, "reset": null, "reset_done": null, "held_complete": false,
-                    "held": [], "requests": [{"id": "{{requestId}}", "size": 9223372036854770000, "kind": "p", "lo": null, "hi": null}],
-                    "reports": [], "grants": [], "acks": []}]}
+                    "held": [], "requests": [{{{request}}, "lo": null, "hi": null}], "reports": [], "grants": [], "acks": []}]}
             """;
-        await ExchangeUntilAsync(nodeA, madeUp, async () => await nodeA.SafePsqlAsync(Database,
-            $"SELECT count(*) FROM worf.sequence_range_grant WHERE request_id = '{requestId}'", token) != "0", "node_a's grant for the made-up pool request", token);
+        await ExchangeUntilAsync(nodeA, () => MadeUpAsync($"\"id\": \"{requestId}\", \"size\": 9223372036854770000, \"kind\": \"p\""), async () => await nodeA.SafePsqlAsync(
+            Database, $"SELECT count(*) FROM worf.sequence_range_grant WHERE request_id = '{requestId}'", token) != "0", "node_a's grant for the made-up pool request", token);
         Assert.AreEqual("16000", await nodeA.SafePsqlAsync(Database,
             $"SELECT hi - lo + 1 FROM worf.sequence_range_grant WHERE request_id = '{requestId}'", token), "the block node_a granted for the made-up pool request");
 
@@ -10344,9 +10347,6 @@ public sealed partial class SequenceRangeTests
 
         // More made-up pool requests take no more than two pools in ten minutes, node_b's reserve among them (1900); a
         // made-up load of all that node_a has left is refused, and node_a goes on inserting (2100).
-        async Task<string> MadeUpAsync(string request) => madeUp
-            .Replace($"\"id\": \"{requestId}\", \"size\": 9223372036854770000, \"kind\": \"p\"", request, StringComparison.Ordinal)
-            .Replace($"\"wal_lsn\": \"{walLsn}\"", $"\"wal_lsn\": \"{await nodeB.SafePsqlAsync(Database, "SELECT pg_current_wal_lsn()", token)}\"", StringComparison.Ordinal);
         for (int i = 0; i < 5; i++)
         {
             _ = await nodeA.SafePsqlAsync(Database,
@@ -10357,8 +10357,8 @@ public sealed partial class SequenceRangeTests
             $"SELECT sum(hi - lo + 1) <= 32000 FROM worf.sequence_range_grant WHERE seqoid = 't_id_seq'::regclass AND grantee_id = {nodeBId} AND kind = 'p'", token),
             "the pools node_a granted node_b in ten minutes (1900)");
         string load = Guid.NewGuid().ToString();
-        _ = await nodeA.SafePsqlAsync(Database,
-            $"SET SESSION AUTHORIZATION {SuperUser}; SELECT worf.sequence_range_exchange('{await MadeUpAsync($"\"id\": \"{load}\", \"size\": 9223372036854770000, \"kind\": \"n\", \"reserved\": true")}')", token);
+        await ExchangeUntilAsync(nodeA, () => MadeUpAsync($"\"id\": \"{load}\", \"size\": 9223372036854770000, \"kind\": \"n\", \"reserved\": true"), async () => await nodeA.SafePsqlAsync(
+            Database, $"SELECT count(*) FROM worf.sequence_range_grant WHERE request_id = '{load}'", token) != "0", "node_a's answer to the made-up load", token);
         Assert.AreEqual("x", await nodeA.SafePsqlAsync(Database, $"SELECT string_agg(kind::text, ',') FROM worf.sequence_range_grant WHERE request_id = '{load}'", token),
             "node_a's answer to the made-up load (2100)");
         _ = await nodeA.SafePsqlAsync(Database, "INSERT INTO t (v) SELECT 'after load' FROM generate_series(1, 10000)", token);
@@ -16135,13 +16135,16 @@ public sealed partial class SequenceRangeTests
     /// by another transaction, as the range worker's, leaves the sequence to the neighbor's next message, rolling back what
     /// it did, as a neighbor's own messages, which repeat what they carry until it's answered, send.
     /// </summary>
-    private static async Task ExchangeUntilAsync(TestNode node, string message, Func<Task<bool>> taken, string what, CancellationToken token)
+    private static Task ExchangeUntilAsync(TestNode node, string message, Func<Task<bool>> taken, string what, CancellationToken token)
+        => ExchangeUntilAsync(node, () => Task.FromResult(message), taken, what, token);
+
+    private static async Task ExchangeUntilAsync(TestNode node, Func<Task<string>> message, Func<Task<bool>> taken, string what, CancellationToken token)
     {
         Stopwatch sending = Stopwatch.StartNew();
         do
         {
             Assert.IsLessThan(TestNode.PollTimeout, sending.Elapsed, what);
-            _ = await node.SafePsqlAsync(Database, $"SET SESSION AUTHORIZATION {SuperUser}; SELECT worf.sequence_range_exchange('{message}')", token);
+            _ = await node.SafePsqlAsync(Database, $"SET SESSION AUTHORIZATION {SuperUser}; SELECT worf.sequence_range_exchange('{await message()}')", token);
         }
         while (!await taken());
     }
