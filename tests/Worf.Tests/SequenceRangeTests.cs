@@ -6708,9 +6708,11 @@ public sealed partial class SequenceRangeTests
     /// which drifts by a thousand instructions a statement from one session to the next. The range worker checks the
     /// sequences only every ten minutes meanwhile, so that its writes don't land in one session's count alone, and
     /// statistics aren't counted. A form over its ceilings is counted again, three times at most, before it counts as
-    /// over, and a version with no ceilings recorded fails with two counts of each and the ceilings they'd give. The test runs
-    /// alone, as valgrind's load would slow the tests beside it. Linux alone, where valgrind runs, which CI installs,
-    /// on every version.
+    /// over. Ceilings hold for the build they were counted on, as its version() and debug_assertions tell it: on another,
+    /// each form is counted twice and the counts and the ceilings they'd give are told, and the test fails in CI, so that
+    /// a change to CI's PostgreSQL has its ceilings counted again, and ends inconclusive elsewhere. The test runs alone,
+    /// as valgrind's load would slow the tests beside it. Linux alone, where valgrind runs, which CI installs, on every
+    /// version.
     /// </summary>
     /// <returns>The test.</returns>
     [TestMethod]
@@ -6737,6 +6739,10 @@ public sealed partial class SequenceRangeTests
         Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT bool_and(state = 'active') FROM worf.sequence_ranges", token),
             "node_a drawing from a block of each managed sequence");
         int version = int.Parse(await nodeA.SafePsqlAsync(Database, "SHOW server_version_num", token), CultureInfo.InvariantCulture) / 10000;
+        string build = await nodeA.SafePsqlAsync(Database, "SELECT version()", token);
+        bool assertions = await nodeA.SafePsqlAsync(Database, "SHOW debug_assertions", token) == "on";
+        bool buildRecorded = s_instructionCeilings.TryGetValue(version, out (string Build, bool Assertions, Dictionary<string, (int Extra, int Worf)> Forms) recordedBuild) &&
+            recordedBuild.Build == build && recordedBuild.Assertions == assertions;
         _ = await nodeA.SafePsqlAsync(Database, "ALTER SYSTEM SET worf.sequence_range_check_interval = '10min'", token);
         await using CallgrindServer server = await CallgrindServer.StartAsync(nodeA, token);
         Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT bool_and(state = 'active') FROM worf.sequence_ranges", token),
@@ -6771,7 +6777,8 @@ public sealed partial class SequenceRangeTests
             // side without worf move by up to 60 from one count to the next, as PostgreSQL's statistics flush as time
             // passes, where worf.so's hold to an instruction. A version with no ceilings recorded is counted twice, the
             // test's time allowing, and its ceilings are given from the higher counts.
-            bool recorded = s_instructionCeilings.TryGetValue((version, form), out (int Extra, int Worf) ceiling);
+            (int Extra, int Worf) ceiling = default;
+            bool recorded = buildRecorded && recordedBuild.Forms.TryGetValue(form, out ceiling);
             List<(double Extra, double Worf)> attempts = [];
             for (int attempt = 0; attempt < (recorded ? 3 : 2); attempt++)
             {
@@ -6791,12 +6798,12 @@ public sealed partial class SequenceRangeTests
 
             (double highestExtra, double highestWorf) = (attempts.Max(attempt => attempt.Extra), attempts.Max(attempt => attempt.Worf));
             ceilings.Add(string.Create(CultureInfo.InvariantCulture,
-                $"[({version}, \"{form}\")] = ({Math.Ceiling(highestExtra + (Math.Abs(highestExtra) * 0.03)):F0}, {Math.Ceiling(highestWorf * 1.03):F0}),"));
-            if (!recorded)
+                $"[\"{form}\"] = ({Math.Ceiling(highestExtra + (Math.Abs(highestExtra) * 0.03)):F0}, {Math.Ceiling(highestWorf * 1.03):F0}),"));
+            if (buildRecorded && !recorded)
             {
-                over.Add($"no ceilings recorded for PostgreSQL {version}'s {form}");
+                over.Add($"no ceiling recorded for {form}");
             }
-            else if (!attempts.Exists(attempt => attempt.Extra <= ceiling.Extra && attempt.Worf <= ceiling.Worf))
+            else if (recorded && !attempts.Exists(attempt => attempt.Extra <= ceiling.Extra && attempt.Worf <= ceiling.Worf))
             {
                 over.Add(string.Create(CultureInfo.InvariantCulture,
                     $"{form}, worf's extra {string.Join(", ", attempts.Select(attempt => attempt.Extra.ToString("F0", CultureInfo.InvariantCulture)))} against {ceiling.Extra}, " +
@@ -6804,54 +6811,87 @@ public sealed partial class SequenceRangeTests
             }
         }
 
-        TestContext.WriteLine($"PostgreSQL {version}, instructions a unit: {string.Join("; ", counted)}");
-        TestContext.WriteLine($"PostgreSQL {version}, ceilings from these counts: {string.Join(" ", ceilings)}");
-        Assert.IsEmpty(over, $"the forms over their instruction ceilings on PostgreSQL {version}: {string.Join("; ", over)}");
+        string onBuild = $"{build}, debug_assertions {(assertions ? "on" : "off")}";
+        TestContext.WriteLine($"{onBuild}, instructions a unit: {string.Join("; ", counted)}");
+        string given = $"[{version}] = (\"{build}\", {(assertions ? "true" : "false")}, new() {{ {string.Join(" ", ceilings)} }}),";
+        TestContext.WriteLine($"the ceilings these counts give: {given}");
+
+        // A build with no ceilings recorded, as another than CI's, counts differently, PGDG's 17.12 the managed new-text
+        // SELECT nextval 3,974 where CI's 3,373: its counts and the ceilings they'd give are told, and in CI the test
+        // fails, so that a change to CI's PostgreSQL has its ceilings counted again.
+        if (!buildRecorded)
+        {
+            string unrecorded = $"no instruction ceilings are recorded for {onBuild}: its counts are {string.Join("; ", counted)}, and the ceilings they give {given}";
+            if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true")
+            {
+                Assert.Fail(unrecorded);
+            }
+
+            Assert.Inconclusive(unrecorded);
+        }
+
+        Assert.IsEmpty(over, $"the forms over their instruction ceilings on {onBuild}: {string.Join("; ", over)}");
     }
 
-    // The ceilings StatementsStayUnderTheirInstructionCeilings holds each form to on each version: #39's merge commit's
-    // own counts in CI's Linux jobs plus 3%, of worf's extra instructions a unit over the database without worf and of
-    // the instructions in worf.so, the higher of two dispatched runs' two counts each (47928842150 and 47933525352, of
-    // the same worf as the merge commit's). The counts leave out what PostgreSQL's builds with assertions do to check
-    // memory, as CallgrindServer says, so they differ from a build's without assertions: on PGDG's 17.12 the new-text
-    // SELECT nextval took 3,774 more over a managed sequence, where CI's 17 counts 3,373.
-    private static readonly Dictionary<(int Version, string Form), (int Extra, int Worf)> s_instructionCeilings = new()
+    // The ceilings StatementsStayUnderTheirInstructionCeilings holds each form to on each version, with the build they
+    // were counted on, as the server's version() and debug_assertions tell it: #39's merge commit's own counts in CI's
+    // Linux jobs plus 3%, of worf's extra instructions a unit over the database without worf and of the instructions in
+    // worf.so, the higher of two dispatched runs' two counts each (47928842150 and 47933525352, of the same worf as the
+    // merge commit's). The counts leave out what PostgreSQL's builds with assertions do to check memory, as
+    // CallgrindServer says, and another build counts differently: PGDG's 17.12 counted SELECT 1 at 902 extra and the
+    // managed new-text SELECT nextval at 3,974, where CI's 17 counts 866 and 3,373.
+    private static readonly Dictionary<int, (string Build, bool Assertions, Dictionary<string, (int Extra, int Worf)> Forms)> s_instructionCeilings = new()
     {
-        [(15, "SELECT 1")] = (896, 428),
-        [(15, "new-text SELECT nextval, plain sequence")] = (1761, 433),
-        [(15, "new-text SELECT nextval, managed sequence")] = (4180, 611),
-        [(15, "one-row INSERT of a new number, plain sequence")] = (2703, 696),
-        [(15, "one-row INSERT of a new number, managed sequence")] = (4938, 874),
-        [(15, "iteration of a DO block of one-row INSERTs, managed sequence")] = (4114, 590),
-        [(15, "row of an INSERT ... SELECT into an identity column, managed sequence")] = (230, 55),
-        [(16, "SELECT 1")] = (897, 428),
-        [(16, "new-text SELECT nextval, plain sequence")] = (1601, 433),
-        [(16, "new-text SELECT nextval, managed sequence")] = (3974, 611),
-        [(16, "one-row INSERT of a new number, plain sequence")] = (2280, 696),
-        [(16, "one-row INSERT of a new number, managed sequence")] = (4848, 874),
-        [(16, "iteration of a DO block of one-row INSERTs, managed sequence")] = (4107, 589),
-        [(16, "row of an INSERT ... SELECT into an identity column, managed sequence")] = (193, 55),
-        [(17, "SELECT 1")] = (892, 428),
-        [(17, "new-text SELECT nextval, plain sequence")] = (1588, 433),
-        [(17, "new-text SELECT nextval, managed sequence")] = (3475, 611),
-        [(17, "one-row INSERT of a new number, plain sequence")] = (2277, 696),
-        [(17, "one-row INSERT of a new number, managed sequence")] = (4725, 874),
-        [(17, "iteration of a DO block of one-row INSERTs, managed sequence")] = (4207, 589),
-        [(17, "row of an INSERT ... SELECT into an identity column, managed sequence")] = (193, 55),
-        [(18, "SELECT 1")] = (877, 425),
-        [(18, "new-text SELECT nextval, plain sequence")] = (1647, 430),
-        [(18, "new-text SELECT nextval, managed sequence")] = (3131, 608),
-        [(18, "one-row INSERT of a new number, plain sequence")] = (2112, 690),
-        [(18, "one-row INSERT of a new number, managed sequence")] = (4991, 868),
-        [(18, "iteration of a DO block of one-row INSERTs, managed sequence")] = (4184, 586),
-        [(18, "row of an INSERT ... SELECT into an identity column, managed sequence")] = (207, 55),
-        [(19, "SELECT 1")] = (880, 425),
-        [(19, "new-text SELECT nextval, plain sequence")] = (1813, 430),
-        [(19, "new-text SELECT nextval, managed sequence")] = (4601, 781),
-        [(19, "one-row INSERT of a new number, plain sequence")] = (3083, 1036),
-        [(19, "one-row INSERT of a new number, managed sequence")] = (5393, 1266),
-        [(19, "iteration of a DO block of one-row INSERTs, managed sequence")] = (5276, 985),
-        [(19, "row of an INSERT ... SELECT into an identity column, managed sequence")] = (206, 55),
+        [15] = ("", true, new()
+        {
+            ["SELECT 1"] = (896, 428),
+            ["new-text SELECT nextval, plain sequence"] = (1761, 433),
+            ["new-text SELECT nextval, managed sequence"] = (4180, 611),
+            ["one-row INSERT of a new number, plain sequence"] = (2703, 696),
+            ["one-row INSERT of a new number, managed sequence"] = (4938, 874),
+            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (4114, 590),
+            ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (230, 55),
+        }),
+        [16] = ("", true, new()
+        {
+            ["SELECT 1"] = (897, 428),
+            ["new-text SELECT nextval, plain sequence"] = (1601, 433),
+            ["new-text SELECT nextval, managed sequence"] = (3974, 611),
+            ["one-row INSERT of a new number, plain sequence"] = (2280, 696),
+            ["one-row INSERT of a new number, managed sequence"] = (4848, 874),
+            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (4107, 589),
+            ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (193, 55),
+        }),
+        [17] = ("", true, new()
+        {
+            ["SELECT 1"] = (892, 428),
+            ["new-text SELECT nextval, plain sequence"] = (1588, 433),
+            ["new-text SELECT nextval, managed sequence"] = (3475, 611),
+            ["one-row INSERT of a new number, plain sequence"] = (2277, 696),
+            ["one-row INSERT of a new number, managed sequence"] = (4725, 874),
+            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (4207, 589),
+            ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (193, 55),
+        }),
+        [18] = ("", true, new()
+        {
+            ["SELECT 1"] = (877, 425),
+            ["new-text SELECT nextval, plain sequence"] = (1647, 430),
+            ["new-text SELECT nextval, managed sequence"] = (3131, 608),
+            ["one-row INSERT of a new number, plain sequence"] = (2112, 690),
+            ["one-row INSERT of a new number, managed sequence"] = (4991, 868),
+            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (4184, 586),
+            ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (207, 55),
+        }),
+        [19] = ("", true, new()
+        {
+            ["SELECT 1"] = (880, 425),
+            ["new-text SELECT nextval, plain sequence"] = (1813, 430),
+            ["new-text SELECT nextval, managed sequence"] = (4601, 781),
+            ["one-row INSERT of a new number, plain sequence"] = (3083, 1036),
+            ["one-row INSERT of a new number, managed sequence"] = (5393, 1266),
+            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (5276, 985),
+            ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (206, 55),
+        }),
     };
 
     /// <summary>

@@ -37,9 +37,13 @@ internal sealed class CallgrindServer : IAsyncDisposable
             ?? throw new InvalidOperationException("valgrind, which counts the instructions, isn't on the PATH");
         TemporaryDirectory counts = new($"worf-callgrind-{Guid.NewGuid():N}");
         string wrapper = Path.Join(counts.FullName, "postgres");
-        await File.WriteAllTextAsync(wrapper, $"""
+        // The .NET runtime's collector reserves address space for its regions by the host's memory, more than valgrind
+        // gives the process it runs on a host with plenty, where the server didn't start: Ankus starts its own servers
+        // under valgrind with a range of 32 GB, which the wrapper sets too unless the environment does.
+        await File.WriteAllTextAsync(wrapper, $$"""
             #!/bin/sh
-            exec {valgrind} --tool=callgrind --trace-children=yes --vgdb=no --dump-before={Marker} --callgrind-out-file={counts.FullName}/cg.%p {node.ProgramPathOf("postgres")} "$@"
+            [ -n "${DOTNET_GCRegionRange+set}" ] || export DOTNET_GCRegionRange={{GcRegionRange}}
+            exec {{valgrind}} --tool=callgrind --trace-children=yes --vgdb=no --dump-before={{Marker}} --callgrind-out-file={{counts.FullName}}/cg.%p {{node.ProgramPathOf("postgres")}} "$@"
 
             """, cancellationToken);
         if (!OperatingSystem.IsWindows())
@@ -51,6 +55,10 @@ internal sealed class CallgrindServer : IAsyncDisposable
         await node.StartServerAsync(cancellationToken, postgres: wrapper);
         return new CallgrindServer(node, counts);
     }
+
+    // The address range the .NET runtime's collector reserves for its regions under valgrind, in hexadecimal bytes, as
+    // DOTNET_GCRegionRange reads it: 32 GB, Ankus's own for the servers it starts under valgrind.
+    private const string GcRegionRange = "800000000";
 
     // The function at whose start callgrind writes out a backend's counts, which neither PostgreSQL's statements here nor
     // worf's own call.
