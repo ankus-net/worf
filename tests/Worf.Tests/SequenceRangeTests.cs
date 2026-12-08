@@ -6836,56 +6836,56 @@ public sealed partial class SequenceRangeTests
     // The ceilings StatementsStayUnderTheirInstructionCeilings holds each form to on each version, with the build they
     // were counted on, as the server's version() and debug_assertions tell it: #39's merge commit's own counts in CI's
     // Linux jobs plus 3%, of worf's extra instructions a unit over the database without worf and of the instructions in
-    // worf.so, the higher of two dispatched runs' two counts each (47928842150 and 47933525352, of the same worf as the
-    // merge commit's). The counts leave out what PostgreSQL's builds with assertions do to check memory, as
+    // worf.so, the highest of three dispatched runs' two counts each (47928842150, 47933525352 and 47996124603, of the
+    // same worf as the merge commit's). The counts leave out what PostgreSQL's builds with assertions do to check memory, as
     // CallgrindServer says, and another build counts differently: PGDG's 17.12 counted SELECT 1 at 902 extra and the
     // managed new-text SELECT nextval at 3,974, where CI's 17 counts 866 and 3,373.
     private static readonly Dictionary<int, (string Build, bool Assertions, Dictionary<string, (int Extra, int Worf)> Forms)> s_instructionCeilings = new()
     {
-        [15] = ("", true, new()
+        [15] = ("PostgreSQL 15.20 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit", true, new()
         {
-            ["SELECT 1"] = (896, 428),
-            ["new-text SELECT nextval, plain sequence"] = (1761, 433),
-            ["new-text SELECT nextval, managed sequence"] = (4180, 611),
+            ["SELECT 1"] = (911, 428),
+            ["new-text SELECT nextval, plain sequence"] = (1787, 433),
+            ["new-text SELECT nextval, managed sequence"] = (4203, 611),
             ["one-row INSERT of a new number, plain sequence"] = (2703, 696),
             ["one-row INSERT of a new number, managed sequence"] = (4938, 874),
             ["iteration of a DO block of one-row INSERTs, managed sequence"] = (4114, 590),
             ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (230, 55),
         }),
-        [16] = ("", true, new()
+        [16] = ("PostgreSQL 16.16 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit", true, new()
         {
             ["SELECT 1"] = (897, 428),
-            ["new-text SELECT nextval, plain sequence"] = (1601, 433),
-            ["new-text SELECT nextval, managed sequence"] = (3974, 611),
+            ["new-text SELECT nextval, plain sequence"] = (1662, 433),
+            ["new-text SELECT nextval, managed sequence"] = (4068, 611),
             ["one-row INSERT of a new number, plain sequence"] = (2280, 696),
-            ["one-row INSERT of a new number, managed sequence"] = (4848, 874),
-            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (4107, 589),
+            ["one-row INSERT of a new number, managed sequence"] = (4904, 874),
+            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (4150, 589),
             ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (193, 55),
         }),
-        [17] = ("", true, new()
+        [17] = ("PostgreSQL 17.12 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit", true, new()
         {
             ["SELECT 1"] = (892, 428),
             ["new-text SELECT nextval, plain sequence"] = (1588, 433),
             ["new-text SELECT nextval, managed sequence"] = (3475, 611),
-            ["one-row INSERT of a new number, plain sequence"] = (2277, 696),
-            ["one-row INSERT of a new number, managed sequence"] = (4725, 874),
+            ["one-row INSERT of a new number, plain sequence"] = (2328, 696),
+            ["one-row INSERT of a new number, managed sequence"] = (4729, 874),
             ["iteration of a DO block of one-row INSERTs, managed sequence"] = (4207, 589),
-            ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (193, 55),
+            ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (199, 55),
         }),
-        [18] = ("", true, new()
+        [18] = ("PostgreSQL 18.7 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit", true, new()
         {
             ["SELECT 1"] = (877, 425),
-            ["new-text SELECT nextval, plain sequence"] = (1647, 430),
+            ["new-text SELECT nextval, plain sequence"] = (1655, 430),
             ["new-text SELECT nextval, managed sequence"] = (3131, 608),
             ["one-row INSERT of a new number, plain sequence"] = (2112, 690),
             ["one-row INSERT of a new number, managed sequence"] = (4991, 868),
-            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (4184, 586),
+            ["iteration of a DO block of one-row INSERTs, managed sequence"] = (4200, 586),
             ["row of an INSERT ... SELECT into an identity column, managed sequence"] = (207, 55),
         }),
-        [19] = ("", true, new()
+        [19] = ("PostgreSQL 19.0 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit", true, new()
         {
             ["SELECT 1"] = (880, 425),
-            ["new-text SELECT nextval, plain sequence"] = (1813, 430),
+            ["new-text SELECT nextval, plain sequence"] = (1821, 430),
             ["new-text SELECT nextval, managed sequence"] = (4601, 781),
             ["one-row INSERT of a new number, plain sequence"] = (3083, 1036),
             ["one-row INSERT of a new number, managed sequence"] = (5393, 1266),
