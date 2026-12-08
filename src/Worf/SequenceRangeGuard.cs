@@ -248,6 +248,29 @@ internal static partial class SequenceRangeGuard
     private static XactCallback s_endCallback;
     private static bool s_endCallbackRead;
 
+    // The other callbacks the guard takes on and off as statements run, each read once: a read of the PL/pgSQL
+    // plugin's two cost each DO block that assigned a draw 1,800 instructions.
+    private static SubXactCallback s_subtransactionEndCallback;
+    private static PLpgSQL_plugin_stmt_begCallback s_statementCallback;
+    private static PLpgSQL_plugin_stmt_endCallback s_statementEndCallback;
+    private static ExecProcNodeMtd s_gatedRowCallback;
+    private static ExecProcNodeMtd s_countedRowCallback;
+    private static bool s_callbacksRead;
+
+    // Reads the callbacks the guard takes on and off as statements run, once.
+    private static void ReadCallbacks()
+    {
+        if (!s_callbacksRead)
+        {
+            s_subtransactionEndCallback = SubtransactionEndCallback;
+            s_statementCallback = PlpgsqlStatementCallback;
+            s_statementEndCallback = PlpgsqlStatementEndCallback;
+            s_gatedRowCallback = GatedRowCallback;
+            s_countedRowCallback = CountedRowCallback;
+            s_callbacksRead = true;
+        }
+    }
+
     private static XactCallback EndCall
     {
         get
@@ -5127,10 +5150,14 @@ internal static partial class SequenceRangeGuard
             subxact = SubtransactionId();
         }
 
-        foreach (uint seqoid in sequences.Where(seqoid => !s_ungatedDrawers.Exists(drawer => drawer.Depth == -1 && drawer.Statement == statement && drawer.Seqoid == seqoid)))
+        for (int i = 0; i < sequences.Count; i++)
         {
-            CountDrawer(seqoid, 1);
-            s_ungatedDrawers.Add((-1, statement, subxact, seqoid));
+            uint seqoid = sequences[i];
+            if (!FunctionNoted(s_ungatedDrawers, statement, seqoid))
+            {
+                CountDrawer(seqoid, 1);
+                s_ungatedDrawers.Add((-1, statement, subxact, seqoid));
+            }
         }
     }
 
@@ -5157,13 +5184,30 @@ internal static partial class SequenceRangeGuard
             subxact = SubtransactionId();
         }
 
-        bool Noted(List<(int Depth, nint Statement, uint Subxact, uint Seqoid)> drawers, uint seqoid)
-            => drawers.Exists(drawer => drawer.Depth == -1 && drawer.Statement == statement && drawer.Seqoid == seqoid);
-
-        foreach (uint seqoid in sequences.Where(seqoid => !Noted(s_ungatedDrawers, seqoid) && !Noted(s_uncountedDrawers, seqoid)).ToList())
+        // The sequences, each once, as their list holds them, are noted as they're looked at, without a closure or
+        // LINQ: those of a DO block that assigned a draw cost each block 1,900 instructions.
+        for (int i = 0; i < sequences.Count; i++)
         {
-            s_uncountedDrawers.Add((-1, statement, subxact, seqoid));
+            uint seqoid = sequences[i];
+            if (!FunctionNoted(s_ungatedDrawers, statement, seqoid) && !FunctionNoted(s_uncountedDrawers, statement, seqoid))
+            {
+                s_uncountedDrawers.Add((-1, statement, subxact, seqoid));
+            }
         }
+    }
+
+    // Whether a list of drawers notes a sequence for a function's statement.
+    private static bool FunctionNoted(List<(int Depth, nint Statement, uint Subxact, uint Seqoid)> drawers, nint statement, uint seqoid)
+    {
+        foreach ((int depth, nint noted, _, uint drawn) in drawers)
+        {
+            if (depth == -1 && noted == statement && drawn == seqoid)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static void ForgetUngatedDrawers()
@@ -5198,7 +5242,8 @@ internal static partial class SequenceRangeGuard
         }
 
         s_gatedRows[(nint)source] = (source->ExecProcNodeReal, drawing);
-        source->ExecProcNodeReal = GatedRowCallback;
+        ReadCallbacks();
+        source->ExecProcNodeReal = s_gatedRowCallback;
         RegisterCounted();
         List<nint> nodes = s_countedNodes.TryGetValue(queryDesc, out (uint Subxact, List<nint> Nodes) counted) ? counted.Nodes : [];
         nodes.Add((nint)source);
@@ -5246,12 +5291,13 @@ internal static partial class SequenceRangeGuard
         {
             ExecProcNodeMtd real = node->ExecProcNodeReal;
             s_rowFunctions[(nint)node] = (real, calls, named);
-            node->ExecProcNodeReal = CountedRowCallback;
+            ReadCallbacks();
+            node->ExecProcNodeReal = s_countedRowCallback;
 
             // A node that has produced a row runs its own function, as ExecProcNodeFirst left it, with no wrapper.
             if (running && node->ExecProcNode.DangerousGetAddress() == real.DangerousGetAddress())
             {
-                node->ExecProcNode = CountedRowCallback;
+                node->ExecProcNode = s_countedRowCallback;
             }
 
             nodes.Add((nint)node);
@@ -5398,16 +5444,17 @@ internal static partial class SequenceRangeGuard
 
         bool ends = s_startedSites.Count > 0 || s_statementScopes > 0;
         bool starts = s_startedSites.Count > 0 || s_unitGates.Count > 0;
+        ReadCallbacks();
         if (starts != s_watchingStarts)
         {
             s_watchingStarts = starts;
-            s_plugin->stmt_beg = starts ? PlpgsqlStatementCallback : default;
+            s_plugin->stmt_beg = starts ? s_statementCallback : default;
         }
 
         if (ends != s_watchingEnds)
         {
             s_watchingEnds = ends;
-            s_plugin->stmt_end = ends ? PlpgsqlStatementEndCallback : default;
+            s_plugin->stmt_end = ends ? s_statementEndCallback : default;
         }
     }
 
@@ -6312,7 +6359,8 @@ internal static partial class SequenceRangeGuard
             return;
         }
 
-        void* counts = CountedRowCallback.DangerousGetAddress();
+        ReadCallbacks();
+        void* counts = s_countedRowCallback.DangerousGetAddress();
         List<nint> kept = [];
         foreach (nint counting in counted.Nodes)
         {
@@ -9832,7 +9880,8 @@ internal static partial class SequenceRangeGuard
         }
 
         s_subtransactionsRegistered = true;
-        NativeMethods.RegisterSubXactCallback(SubtransactionEndCallback, null);
+        ReadCallbacks();
+        NativeMethods.RegisterSubXactCallback(s_subtransactionEndCallback, null);
     }
 
     // Sees the transaction that took the callbacks end, or be prepared, and then takes them off: it lets the gates go
@@ -9879,7 +9928,8 @@ internal static partial class SequenceRangeGuard
 #endif
         if (subtransactions)
         {
-            NativeMethods.UnregisterSubXactCallback(SubtransactionEndCallback, null);
+            ReadCallbacks();
+            NativeMethods.UnregisterSubXactCallback(s_subtransactionEndCallback, null);
         }
 
         try
@@ -10037,9 +10087,16 @@ internal static partial class SequenceRangeGuard
             return;
         }
 
-        foreach (uint seqoid in sequences.Order())
+        if (sequences.Count == 1)
         {
-            GateUnit(seqoid);
+            GateUnit(sequences[0]);
+        }
+        else
+        {
+            foreach (uint seqoid in sequences.Order())
+            {
+                GateUnit(seqoid);
+            }
         }
 
         HearOfSwitches();
@@ -10666,7 +10723,18 @@ internal static partial class SequenceRangeGuard
     }
 
     // Whether a statement that writes, as an insert or a COPY, holds a sequence's gate, and checks it at its rows itself.
-    private static bool StatementGated(uint seqoid) => s_gating.Exists(entry => entry.Sequences.Contains(seqoid));
+    private static bool StatementGated(uint seqoid)
+    {
+        foreach ((_, _, List<uint> sequences) in s_gating)
+        {
+            if (sequences.Contains(seqoid))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     // Gives a statement drawing from a sequence without its gate its count of draws before it checks the sequence again,
     // and counts them in the shared table, which other statements' checks leave them.
@@ -12305,12 +12373,12 @@ internal static partial class SequenceRangeGuard
         }
 
         s_namingGrantors = true;
-        List<uint> waiting = [];
+        List<uint> waiting = s_noneUnconfirmed;
         List<uint> switching = [];
-        List<uint> counted = [];
+        List<uint> counted = s_noneUnconfirmed;
         bool unnamed = false;
         bool anyOf = false;
-        HashSet<uint> spelled = [];
+        HashSet<uint> spelled = s_noneSpelled;
         try
         {
             Reload();
@@ -12347,8 +12415,16 @@ internal static partial class SequenceRangeGuard
                     counted = [.. named.Where(seqoid => starting.Switched.Contains(seqoid) && s_drawingUngated.ContainsKey(seqoid))];
                 }
 
-                switching = [.. named.Where(seqoid => seqoid != snowflake && s_sequences.ContainsKey(seqoid) && !StatementGated(seqoid) &&
-                    (plpgsql || starting!.Switched.Add(seqoid)))];
+                switching = new List<uint>(named.Count);
+                foreach (uint seqoid in named)
+                {
+                    if (seqoid == snowflake || !s_sequences.ContainsKey(seqoid) || StatementGated(seqoid) || (!plpgsql && !starting!.Switched.Add(seqoid)))
+                    {
+                        continue;
+                    }
+
+                    switching.Add(seqoid);
+                }
             }
 
             // A PL/pgSQL expression starts its calls once a transaction, so each goes through the guard from the
@@ -12479,22 +12555,35 @@ internal static partial class SequenceRangeGuard
         // An expression that takes its draw from a pool counts among the sequence's drawers only once it checks the
         // sequence, as a statement does: the count, which locks the shared table twice a block, cost a DO block of
         // 1,000 draws five hundredths of its time.
-        List<uint> pooled = poolable ? [.. switching.Where(TakeAsStarting)] : [];
+        // The lists are built without LINQ, which cost each DO block that assigned a draw 3,000 instructions.
+        List<uint> pooled = [];
         if (poolable)
         {
-            CountFunction(pooled.Count == 0 ? switching : [.. switching.Except(pooled)]);
+            for (int i = 0; i < switching.Count; i++)
+            {
+                if (TakeAsStarting(switching[i]))
+                {
+                    pooled.Add(switching[i]);
+                }
+            }
+
+            CountFunction(pooled.Count == 0 ? switching : Without(switching, pooled));
             DeferFunctionCount(pooled);
         }
 
         if (pooled.Count > 0)
         {
             DeferUngated(pooled);
-            switching = [.. switching.Except(pooled)];
+            switching = Without(switching, pooled);
         }
 
-        foreach (uint seqoid in switching.Where(seqoid => !anyOf || spelled.Contains(seqoid) || RunOut(seqoid, Position(seqoid), rowCalls)))
+        for (int i = 0; i < switching.Count; i++)
         {
-            WaitWhileShort(seqoid, anyOf && !spelled.Contains(seqoid) ? rowCalls : rowDraws);
+            uint seqoid = switching[i];
+            if (!anyOf || spelled.Contains(seqoid) || RunOut(seqoid, Position(seqoid), rowCalls))
+            {
+                WaitWhileShort(seqoid, anyOf && !spelled.Contains(seqoid) ? rowCalls : rowDraws);
+            }
         }
 
         if (switching.Count > 0)
@@ -12526,8 +12615,27 @@ internal static partial class SequenceRangeGuard
         }
     }
 
-    // The sequences whose grantors haven't answered, where every one has.
+    // The sequences whose grantors haven't answered, where every one has, and none at all, as a start that waits for
+    // none and counts none down holds: nothing adds to either.
     private static readonly List<uint> s_noneUnconfirmed = [];
+
+    // The sequences an expression that may draw from any names itself, where it names none, which nothing adds to.
+    private static readonly HashSet<uint> s_noneSpelled = [];
+
+    // The sequences of a list, each once, in its order, but for those of another.
+    private static List<uint> Without(List<uint> sequences, List<uint> others)
+    {
+        List<uint> rest = new(sequences.Count);
+        for (int i = 0; i < sequences.Count; i++)
+        {
+            if (!others.Contains(sequences[i]) && !rest.Contains(sequences[i]))
+            {
+                rest.Add(sequences[i]);
+            }
+        }
+
+        return rest;
+    }
 
     // Notes what a VALUES row's call came to, with what the guard had read then, for the row's next calls.
     private static unsafe void Settle(WorfStartingStatement starting, List<uint> counted, bool unnamed)
@@ -14839,7 +14947,20 @@ internal static partial class SequenceRangeGuard
     // statements without their ends. The gates are the transaction's own, so PostgreSQL doesn't let them go with it.
     private static void ForgetGatesOf(uint aborted)
     {
-        foreach (uint seqoid in s_gates.Where(gate => gate.Value == aborted).Select(gate => gate.Key).ToList())
+        // Each transaction that drew ends here: the gates and the lists are looked at without LINQ or closures, which
+        // cost each DO block that assigned a draw 1,000 instructions.
+        List<uint> gates = [];
+        foreach ((uint seqoid, uint subxact) in s_gates)
+        {
+            if (subxact != aborted)
+            {
+                continue;
+            }
+
+            gates.Add(seqoid);
+        }
+
+        foreach (uint seqoid in gates)
         {
             _ = s_gates.Remove(seqoid);
             ReleaseGate(seqoid, ShareLock);
@@ -14860,8 +14981,20 @@ internal static partial class SequenceRangeGuard
         s_settledRunning.Clear();
         s_soleRunning = 0;
         s_settledStarting = default;
-        _ = s_gating.RemoveAll(entry => entry.Subxact == aborted);
-        int dead = s_scopes.FindIndex(scope => scope.Subxact != 0 && scope.Subxact >= aborted);
+        for (int i = s_gating.Count - 1; i >= 0; i--)
+        {
+            if (s_gating[i].Subxact == aborted)
+            {
+                s_gating.RemoveAt(i);
+            }
+        }
+
+        int dead = -1;
+        for (int i = 0; i < s_scopes.Count && dead < 0; i++)
+        {
+            dead = s_scopes[i].Subxact != 0 && s_scopes[i].Subxact >= aborted ? i : -1;
+        }
+
         if (dead >= 0)
         {
             CloseScopes(dead, false);

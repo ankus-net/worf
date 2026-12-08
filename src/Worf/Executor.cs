@@ -60,6 +60,16 @@ internal static unsafe partial class Executor
     private static ExecutorEnd_hook_type s_nextExecutorEndHook;
     private static amvalidate_function s_nextNeedsFmgrHook;
     private static fmgr_hook_type s_nextFmgrHook;
+
+    // worf's own hooks, read once as they're installed: each read of a callback property builds the callback again,
+    // and the run, finish and end hooks leave their chains and come back as statements the guard follows alternate with
+    // those it leaves alone.
+    private static object_access_hook_type s_objectAccessCall;
+    private static ExecutorStart_hook_type s_executorStartCall;
+    private static ExecutorRun_hook_type s_executorRunCall;
+    private static ExecutorEnd_hook_type s_executorFinishCall;
+    private static ExecutorEnd_hook_type s_executorEndCall;
+    private static amvalidate_function s_needsFmgrHookCall;
     private static bool s_installed;
 
 #if ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17
@@ -223,28 +233,35 @@ internal static unsafe partial class Executor
         s_nextProcessUtilityHook = NativeGlobals.ProcessUtility_hook;
         NativeGlobals.ProcessUtility_hook = ProcessUtilityCallback;
 
+        s_objectAccessCall = ObjectAccessCallback;
+        s_executorStartCall = ExecutorStartCallback;
+        s_executorRunCall = ExecutorRunCallback;
+        s_executorFinishCall = ExecutorFinishCallback;
+        s_executorEndCall = ExecutorEndCallback;
+        s_needsFmgrHookCall = NeedsFmgrHookCallback;
+
         // Object access hook
         s_nextObjectAccessHook = NativeGlobals.object_access_hook;
-        NativeGlobals.object_access_hook = ObjectAccessCallback;
+        NativeGlobals.object_access_hook = s_objectAccessCall;
 
         // Executor start hook, which holds back writes to tables another node changes.
         s_nextExecutorStartHook = NativeGlobals.ExecutorStart_hook;
-        NativeGlobals.ExecutorStart_hook = ExecutorStartCallback;
+        NativeGlobals.ExecutorStart_hook = s_executorStartCall;
 
         // Executor run and finish hooks, which tell the sequence range guard a statement routing rows to partitions runs.
         s_nextExecutorRunHook = NativeGlobals.ExecutorRun_hook;
-        NativeGlobals.ExecutorRun_hook = ExecutorRunCallback;
+        NativeGlobals.ExecutorRun_hook = s_executorRunCall;
         s_nextExecutorFinishHook = NativeGlobals.ExecutorFinish_hook;
-        NativeGlobals.ExecutorFinish_hook = ExecutorFinishCallback;
+        NativeGlobals.ExecutorFinish_hook = s_executorFinishCall;
 
         // Executor end hook, which tells the sequence range guard a statement has ended.
         s_nextExecutorEndHook = NativeGlobals.ExecutorEnd_hook;
-        NativeGlobals.ExecutorEnd_hook = ExecutorEndCallback;
+        NativeGlobals.ExecutorEnd_hook = s_executorEndCall;
 
         // The fmgr hook check, which PostgreSQL makes before it runs or inlines a function that isn't built in, notes
         // the functions DDL being replicated uses.
         s_nextNeedsFmgrHook = NativeGlobals.needs_fmgr_hook;
-        NativeGlobals.needs_fmgr_hook = NeedsFmgrHookCallback;
+        NativeGlobals.needs_fmgr_hook = s_needsFmgrHookCall;
 
         // The fmgr hook, which runs as the functions the check asked for it for start, as the trigger functions whose
         // C code the sequence range guard can't see draw.
@@ -264,10 +281,10 @@ internal static unsafe partial class Executor
         // be the first to run.
         nint program = NativeLibrary.GetMainProgramHandle();
         s_objectAccessHook = NativeLibrary.TryGetExport(program, "object_access_hook", out nint access) ? (nint*)access : null;
-        s_objectAccessAddress = (nint)ObjectAccessCallback.DangerousGetAddress();
+        s_objectAccessAddress = (nint)s_objectAccessCall.DangerousGetAddress();
         s_objectAccessHookRead = true;
         s_fmgrCheckHook = NativeLibrary.TryGetExport(program, "needs_fmgr_hook", out nint check) ? (nint*)check : null;
-        s_fmgrCheckAddress = (nint)NeedsFmgrHookCallback.DangerousGetAddress();
+        s_fmgrCheckAddress = (nint)s_needsFmgrHookCall.DangerousGetAddress();
         s_fmgrCheckHookRead = true;
         s_installed = true;
     }
@@ -311,37 +328,37 @@ internal static unsafe partial class Executor
         }
 
         s_standingAside = true;
-        if (NativeGlobals.ExecutorStart_hook.DangerousGetAddress() == ExecutorStartCallback.DangerousGetAddress())
+        if (NativeGlobals.ExecutorStart_hook.DangerousGetAddress() == s_executorStartCall.DangerousGetAddress())
         {
             NativeGlobals.ExecutorStart_hook = s_nextExecutorStartHook;
             s_hooksOut |= StartOut;
         }
 
-        if (NativeGlobals.ExecutorRun_hook.DangerousGetAddress() == ExecutorRunCallback.DangerousGetAddress())
+        if (NativeGlobals.ExecutorRun_hook.DangerousGetAddress() == s_executorRunCall.DangerousGetAddress())
         {
             NativeGlobals.ExecutorRun_hook = s_nextExecutorRunHook;
             s_hooksOut |= RunOut;
         }
 
-        if (NativeGlobals.ExecutorFinish_hook.DangerousGetAddress() == ExecutorFinishCallback.DangerousGetAddress())
+        if (NativeGlobals.ExecutorFinish_hook.DangerousGetAddress() == s_executorFinishCall.DangerousGetAddress())
         {
             NativeGlobals.ExecutorFinish_hook = s_nextExecutorFinishHook;
             s_hooksOut |= FinishOut;
         }
 
-        if (NativeGlobals.ExecutorEnd_hook.DangerousGetAddress() == ExecutorEndCallback.DangerousGetAddress())
+        if (NativeGlobals.ExecutorEnd_hook.DangerousGetAddress() == s_executorEndCall.DangerousGetAddress())
         {
             NativeGlobals.ExecutorEnd_hook = s_nextExecutorEndHook;
             s_hooksOut |= EndOut;
         }
 
-        if (NativeGlobals.object_access_hook.DangerousGetAddress() == ObjectAccessCallback.DangerousGetAddress())
+        if (NativeGlobals.object_access_hook.DangerousGetAddress() == s_objectAccessCall.DangerousGetAddress())
         {
             NativeGlobals.object_access_hook = s_nextObjectAccessHook;
             s_hooksOut |= AccessOut;
         }
 
-        if (NativeGlobals.needs_fmgr_hook.DangerousGetAddress() == NeedsFmgrHookCallback.DangerousGetAddress())
+        if (NativeGlobals.needs_fmgr_hook.DangerousGetAddress() == s_needsFmgrHookCall.DangerousGetAddress())
         {
             NativeGlobals.needs_fmgr_hook = s_nextNeedsFmgrHook;
             s_hooksOut |= NeedsFmgrOut;
@@ -366,37 +383,37 @@ internal static unsafe partial class Executor
         if ((s_hooksOut & StartOut) != 0)
         {
             s_nextExecutorStartHook = NativeGlobals.ExecutorStart_hook;
-            NativeGlobals.ExecutorStart_hook = ExecutorStartCallback;
+            NativeGlobals.ExecutorStart_hook = s_executorStartCall;
         }
 
         if ((s_hooksOut & RunOut) != 0)
         {
             s_nextExecutorRunHook = NativeGlobals.ExecutorRun_hook;
-            NativeGlobals.ExecutorRun_hook = ExecutorRunCallback;
+            NativeGlobals.ExecutorRun_hook = s_executorRunCall;
         }
 
         if ((s_hooksOut & FinishOut) != 0)
         {
             s_nextExecutorFinishHook = NativeGlobals.ExecutorFinish_hook;
-            NativeGlobals.ExecutorFinish_hook = ExecutorFinishCallback;
+            NativeGlobals.ExecutorFinish_hook = s_executorFinishCall;
         }
 
         if ((s_hooksOut & EndOut) != 0)
         {
             s_nextExecutorEndHook = NativeGlobals.ExecutorEnd_hook;
-            NativeGlobals.ExecutorEnd_hook = ExecutorEndCallback;
+            NativeGlobals.ExecutorEnd_hook = s_executorEndCall;
         }
 
         if ((s_hooksOut & AccessOut) != 0)
         {
             s_nextObjectAccessHook = NativeGlobals.object_access_hook;
-            NativeGlobals.object_access_hook = ObjectAccessCallback;
+            NativeGlobals.object_access_hook = s_objectAccessCall;
         }
 
         if ((s_hooksOut & NeedsFmgrOut) != 0)
         {
             s_nextNeedsFmgrHook = NativeGlobals.needs_fmgr_hook;
-            NativeGlobals.needs_fmgr_hook = NeedsFmgrHookCallback;
+            NativeGlobals.needs_fmgr_hook = s_needsFmgrHookCall;
         }
 
         s_hooksOut = 0;
@@ -1156,19 +1173,19 @@ internal static unsafe partial class Executor
     // does.
     private static void TakeRunHooksOut(int hooks)
     {
-        if ((hooks & RunOut) != 0 && (s_runHooksOut & RunOut) == 0 && NativeGlobals.ExecutorRun_hook.DangerousGetAddress() == ExecutorRunCallback.DangerousGetAddress())
+        if ((hooks & RunOut) != 0 && (s_runHooksOut & RunOut) == 0 && NativeGlobals.ExecutorRun_hook.DangerousGetAddress() == s_executorRunCall.DangerousGetAddress())
         {
             NativeGlobals.ExecutorRun_hook = s_nextExecutorRunHook;
             s_runHooksOut |= RunOut;
         }
 
-        if ((hooks & FinishOut) != 0 && (s_runHooksOut & FinishOut) == 0 && NativeGlobals.ExecutorFinish_hook.DangerousGetAddress() == ExecutorFinishCallback.DangerousGetAddress())
+        if ((hooks & FinishOut) != 0 && (s_runHooksOut & FinishOut) == 0 && NativeGlobals.ExecutorFinish_hook.DangerousGetAddress() == s_executorFinishCall.DangerousGetAddress())
         {
             NativeGlobals.ExecutorFinish_hook = s_nextExecutorFinishHook;
             s_runHooksOut |= FinishOut;
         }
 
-        if ((hooks & EndOut) != 0 && (s_runHooksOut & EndOut) == 0 && NativeGlobals.ExecutorEnd_hook.DangerousGetAddress() == ExecutorEndCallback.DangerousGetAddress())
+        if ((hooks & EndOut) != 0 && (s_runHooksOut & EndOut) == 0 && NativeGlobals.ExecutorEnd_hook.DangerousGetAddress() == s_executorEndCall.DangerousGetAddress())
         {
             NativeGlobals.ExecutorEnd_hook = s_nextExecutorEndHook;
             s_runHooksOut |= EndOut;
@@ -1187,19 +1204,19 @@ internal static unsafe partial class Executor
         if ((s_runHooksOut & hooks & RunOut) != 0)
         {
             s_nextExecutorRunHook = NativeGlobals.ExecutorRun_hook;
-            NativeGlobals.ExecutorRun_hook = ExecutorRunCallback;
+            NativeGlobals.ExecutorRun_hook = s_executorRunCall;
         }
 
         if ((s_runHooksOut & hooks & FinishOut) != 0)
         {
             s_nextExecutorFinishHook = NativeGlobals.ExecutorFinish_hook;
-            NativeGlobals.ExecutorFinish_hook = ExecutorFinishCallback;
+            NativeGlobals.ExecutorFinish_hook = s_executorFinishCall;
         }
 
         if ((s_runHooksOut & hooks & EndOut) != 0)
         {
             s_nextExecutorEndHook = NativeGlobals.ExecutorEnd_hook;
-            NativeGlobals.ExecutorEnd_hook = ExecutorEndCallback;
+            NativeGlobals.ExecutorEnd_hook = s_executorEndCall;
         }
 
         s_runHooksOut &= ~hooks;
