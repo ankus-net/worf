@@ -977,7 +977,7 @@ internal static unsafe partial class Executor
             TakeRunHooksOut(RunOut | FinishOut | EndOut);
         }
 
-        if (!s_fmgrCheckOut)
+        if (!s_fmgrCheckOut && SequenceRangeGuard.LeavesFmgrCheck)
         {
             TakeFmgrCheckOut();
         }
@@ -1153,16 +1153,23 @@ internal static unsafe partial class Executor
     private static bool s_objectAccessHookRead;
     private static nint s_objectAccessAddress;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static nint* ObjectAccessHookAddress()
     {
         if (!s_objectAccessHookRead)
         {
-            s_objectAccessHook = NativeLibrary.TryGetExport(NativeLibrary.GetMainProgramHandle(), "object_access_hook", out nint hook) ? (nint*)hook : null;
-            s_objectAccessAddress = (nint)ObjectAccessCallback.DangerousGetAddress();
-            s_objectAccessHookRead = true;
+            ReadObjectAccessHook();
         }
 
         return s_objectAccessHook;
+    }
+
+    // Finds where PostgreSQL keeps its object access hook, and the address of worf's, once.
+    private static void ReadObjectAccessHook()
+    {
+        s_objectAccessHook = NativeLibrary.TryGetExport(NativeLibrary.GetMainProgramHandle(), "object_access_hook", out nint hook) ? (nint*)hook : null;
+        s_objectAccessAddress = (nint)ObjectAccessCallback.DangerousGetAddress();
+        s_objectAccessHookRead = true;
     }
 
     // The run, finish and end hooks out of their chains for the statements the guard leaves alone, one bit each, as
@@ -1253,6 +1260,15 @@ internal static unsafe partial class Executor
         SequenceRangeGuard.TakeOffEndCallback();
 #endif
 
+        // A statement within another whose plan the guard walked and left alone before, as each of a PL/pgSQL loop's
+        // after the first, is left alone again without the walk and the looks before it, while nothing the walk read
+        // has changed.
+        if (SequenceRangeGuard.LeftAloneBefore(queryDesc, eflags))
+        {
+            StartUnfollowed(queryDesc, eflags);
+            return;
+        }
+
         // A statement that reads no table and calls no function, as SELECT 1 and a SELECT of constants do, holds nothing
         // the guard follows, writes or counts, and starts as PostgreSQL starts it, after one test of its plan, before any
         // of the counting by transaction: that counting and the guard's look at the plan cost SELECT 1 543 instructions
@@ -1302,6 +1318,11 @@ internal static unsafe partial class Executor
         else if (!SequenceRangeGuard.KeptPlan(queryDesc) && SequenceRangeGuard.Unfollowed(queryDesc, eflags))
         {
             SequenceRangeGuard.NoteWalked();
+            if (SequenceRangeGuard.MayStartAgain)
+            {
+                SequenceRangeGuard.KeepLeftAlone(queryDesc, eflags);
+            }
+
             StartUnfollowed(queryDesc, eflags);
             return;
         }

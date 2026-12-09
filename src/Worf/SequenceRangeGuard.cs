@@ -1782,6 +1782,144 @@ internal static partial class SequenceRangeGuard
     // Whether a statement may run with the object access hook out of its chain, as Unfollowed has it.
     private static bool RunsWithoutAccess(bool triggered) => !triggered && s_commandDepth == 0 && ClientBackend() && !DdlReplication.Running;
 
+    // The plans Unfollowed walked and left alone of statements that start within another, as a PL/pgSQL loop's do, by
+    // their address, a place for each of a few, which holds its plan until the plan's memory goes, so that plans that
+    // share a place are each bound to their memory once at most; null until one is kept. A statement that starts with
+    // the plan again goes without the walk and the looks before it, which cost each PERFORM of a loop over a plain
+    // sequence 480 of the 780 instructions of worf's its start ran: the one processor of CI's Windows runners that ran
+    // that start at 1.7 times the cycles the others did took a loop of them past its bound.
+    private static unsafe WorfLeftAlonePlan* s_leftAlone;
+    private const int LeftAlonePlaces = 8;
+    private static long s_leftAloneNumber;
+
+    // The place of the plans kept left alone a plan's address has.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe WorfLeftAlonePlan* LeftAlonePlace(WorfLeftAlonePlan* places, nint plan) => places + ((plan >> 4) & (LeftAlonePlaces - 1));
+
+    /// <summary>
+    /// Checks, as a statement starts, whether the guard keeps its plan as one it left alone, as <see cref="KeepLeftAlone"/>
+    /// keeps it, while it follows no statement and nothing the walk read has changed: the tables, types, constraints,
+    /// functions and schemas the guard hears of, the blocks, and the executor's flags. A plan whose calls of nextval
+    /// start as it runs isn't kept, so the statement is left alone wherever it runs, as Unfollowed would leave it. The
+    /// test of the plan's place is inline, where each statement asks, as SELECT 1 does in a session that kept none.
+    /// </summary>
+    /// <param name="queryDesc">The statement.</param>
+    /// <param name="eflags">The executor's flags.</param>
+    /// <returns>Whether the statement is left alone again, with the calls its plan makes as the walk found them.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static unsafe bool LeftAloneBefore(QueryDesc* queryDesc, int eflags)
+    {
+        WorfLeftAlonePlan* places = s_leftAlone;
+        if (places is null)
+        {
+            return false;
+        }
+
+        nint planned = (nint)queryDesc->plannedstmt;
+        WorfLeftAlonePlan* kept = LeftAlonePlace(places, planned);
+        return kept->Plan == planned && planned != 0 && LeftAloneAsKept(kept, (PlannedStmt*)planned, eflags);
+    }
+
+    // Whether a statement whose plan the guard keeps as one it left alone is left alone again, as LeftAloneBefore has it.
+    private static unsafe bool LeftAloneAsKept(WorfLeftAlonePlan* kept, PlannedStmt* planned, int eflags)
+    {
+        // A plan is kept only once the backend read the blocks, as it found where the fast draws' counter is.
+        if (kept->Tree != (nint)planned->planTree || kept->Flags != eflags || kept->TablesStamp != s_tablesStamp || kept->Version != s_version ||
+            kept->Changes != Volatile.Read(ref s_fastDraws[WorfFastDraws.Changes]) || kept->LocalVersion != SequenceRanges.LocalVersion || Worf.InOwnSql ||
+            FollowsAny)
+        {
+            return false;
+        }
+
+        UnfollowedCalls = kept->Calls;
+        DrawsAsItRuns = false;
+        return true;
+    }
+
+    /// <summary>
+    /// Gets whether a statement may start within another, as a utility statement's or a function's do, whose plans
+    /// <see cref="KeepLeftAlone"/> may keep: inline, so that a client's statement left alone after a walk, whose plan
+    /// goes as it ends, costs no call.
+    /// </summary>
+    internal static bool MayStartAgain
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => s_commandDepth > 0 || s_scopes.Count > 0;
+    }
+
+    /// <summary>
+    /// Keeps the plan of a statement Unfollowed just walked and left alone, where it starts within another, as a
+    /// PL/pgSQL statement does, which starts with the same plan again, and the plan's place holds none: bound to the
+    /// plan's memory, which removes it as it goes, with the stamps the walk read. A plan whose calls of nextval start as
+    /// it runs isn't kept, as whether it's left alone depends on where it runs, nor is one in a database where worf
+    /// manages no sequence, which ManagesNone leaves alone first, nor one whose walk read the blocks before a change to
+    /// them was told.
+    /// </summary>
+    /// <param name="queryDesc">The statement.</param>
+    /// <param name="eflags">The executor's flags.</param>
+    internal static unsafe void KeepLeftAlone(QueryDesc* queryDesc, int eflags)
+    {
+        PlannedStmt* planned = queryDesc->plannedstmt;
+        if (!s_walked || DrawsAsItRuns || planned is null || Worf.InOwnSql || s_sequences.Count == 0 || !ReadAsLastRead() || !Within())
+        {
+            return;
+        }
+
+        if (s_leftAlone is null)
+        {
+            s_leftAlone = (WorfLeftAlonePlan*)NativeMemory.AllocZeroed(LeftAlonePlaces, (nuint)sizeof(WorfLeftAlonePlan));
+        }
+
+        WorfLeftAlonePlan* place = LeftAlonePlace(s_leftAlone, (nint)planned);
+        if (place->Plan != 0)
+        {
+            return;
+        }
+
+        // The stamp moves only once the guard hears of changes, which a plan that wrote no table and coerced to no domain
+        // didn't have it listen for yet.
+        WatchTables();
+        ReadResetRegistrar();
+        MemoryContextData* memory = s_resetRegistrar is null ? null : NativeMethods.GetMemoryChunkContext(planned);
+        MemoryContextCallback* told = memory is null ? null : (MemoryContextCallback*)AllocZeroed(memory, (nuint)(sizeof(MemoryContextCallback) + (2 * sizeof(long))));
+        if (told is null)
+        {
+            return;
+        }
+
+        // The plan's address and the entry's number follow the callback in the same piece.
+        long* bound = (long*)(told + 1);
+        bound[0] = (long)planned;
+        bound[1] = ++s_leftAloneNumber;
+        told->func = new MemoryContextCallbackFunction((delegate* unmanaged[Cdecl]<void*, void>)&LeftAlonePlanGone);
+        told->arg = bound;
+        s_resetRegistrar(memory, told);
+        *place = new()
+        {
+            Plan = (nint)planned,
+            Tree = (nint)planned->planTree,
+            Number = bound[1],
+            TablesStamp = s_tablesStamp,
+            Version = s_version,
+            LocalVersion = s_localVersion,
+            Changes = s_changesRead,
+            Flags = eflags,
+            Calls = UnfollowedCalls,
+        };
+    }
+
+    // Removes the plan kept left alone that a plan's memory held, as the memory goes, unless another took its place.
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void LeftAlonePlanGone(void* arg)
+    {
+        long* bound = (long*)arg;
+        WorfLeftAlonePlan* place = LeftAlonePlace(s_leftAlone, (nint)bound[0]);
+        if (place->Plan == (nint)bound[0] && place->Number == bound[1])
+        {
+            place->Plan = 0;
+        }
+    }
+
     /// <summary>
     /// Checks whether a statement's plan calls none of a user's functions, as those the planner inlined.
     /// </summary>
@@ -1814,17 +1952,17 @@ internal static partial class SequenceRangeGuard
     /// <returns>Whether worf manages none.</returns>
     internal static unsafe bool ManagesNone(QueryDesc* queryDesc, int eflags)
     {
-        const int ExplainOnly = 0x0001;
-        PlannedStmt* planned = queryDesc->plannedstmt;
-        if (planned is null || (eflags & ExplainOnly) != 0 || planned->hasModifyingCTE || Worf.InOwnSql ||
-            planned->commandType is not (CmdType.CMD_SELECT or CmdType.CMD_INSERT or CmdType.CMD_UPDATE or CmdType.CMD_DELETE))
+        // A database whose blocks named a managed sequence when this backend last read them goes as before, without a
+        // read again, or a look at the plan: whatever reads the blocks next finds a change.
+        if (s_version >= 0 && s_sequences.Count != 0)
         {
             return false;
         }
 
-        // A database whose blocks named a managed sequence when this backend last read them goes as before, without a
-        // read again: whatever reads the blocks next finds a change.
-        if (s_version >= 0 && s_sequences.Count != 0)
+        const int ExplainOnly = 0x0001;
+        PlannedStmt* planned = queryDesc->plannedstmt;
+        if (planned is null || (eflags & ExplainOnly) != 0 || planned->hasModifyingCTE || Worf.InOwnSql ||
+            planned->commandType is not (CmdType.CMD_SELECT or CmdType.CMD_INSERT or CmdType.CMD_UPDATE or CmdType.CMD_DELETE))
         {
             return false;
         }
@@ -2551,14 +2689,16 @@ internal static partial class SequenceRangeGuard
     /// </summary>
     internal static void CountUnfollowed()
     {
-        // A statement the guard leaves alone starts outside every scope and statement the guard follows.
-        if (KeepsNothingToLetGo)
+        // A statement the guard leaves alone starts outside every scope and statement the guard follows. One within a
+        // utility statement, as a DO block's, or within a statement starting isn't counted, which is tested before the
+        // backend's transaction is read.
+        if (KeepsNothingToLetGo || s_commandDepth != 0 || s_starting.Count != 0)
         {
             return;
         }
 
         uint transaction = Lxid();
-        if (transaction != s_transactionSeen && s_commandDepth == 0 && s_starting.Count == 0)
+        if (transaction != s_transactionSeen)
         {
             NoteTransaction(transaction);
         }
@@ -10857,7 +10997,11 @@ internal static partial class SequenceRangeGuard
     /// Gets whether the fmgr hook check may leave its chain: in a client's backend, while no statement the guard follows
     /// runs, outside any utility statement and PL/pgSQL, as <see cref="Executor.TakeFmgrCheckOut"/> has it.
     /// </summary>
-    internal static bool LeavesFmgrCheck => s_commandDepth == 0 && s_followed.Count == 0 && ClientBackend() && !ReadingHookedCall;
+    internal static bool LeavesFmgrCheck
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => s_commandDepth == 0 && s_followed.Count == 0 && ClientBackend() && !ReadingHookedCall;
+    }
 
     // Whether a statement that starts does so within another statement's run, or within a utility statement, as a
     // function's or a DO block's statements do.

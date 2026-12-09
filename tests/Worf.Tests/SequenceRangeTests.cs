@@ -4837,6 +4837,54 @@ public sealed partial class SequenceRangeTests
     }
 
     /// <summary>
+    /// A PL/pgSQL loop's statement whose plan the guard walked and left alone is left alone again without the walk while
+    /// nothing the walk read changes: a procedure's loop of 1,000 PERFORMs of a plain sequence walks the plan once, where
+    /// each walked it before, which cost each 480 of worf's instructions. Once worf manages the sequence, the same
+    /// session's next call, whose plan PostgreSQL keeps, draws from the node's block, as the guard follows the statement
+    /// again.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [TestMethod]
+    public async Task LoopsWalkALeftAlonePlanOnce()
+    {
+        CancellationToken token = TestContext.CancellationToken;
+        await using TestNode nodeA = await StartNodeAsync("node_a", token);
+        _ = await nodeA.SafePsqlAsync(Database, """
+            CREATE SEQUENCE s1; CREATE SEQUENCE ps;
+            SELECT worf.enable_sequence_range('s1', participants := '{}', range_size := 100000);
+            CREATE PROCEDURE draw_ps(n int, INOUT last bigint DEFAULT 0) LANGUAGE plpgsql AS $$
+            BEGIN
+                FOR i IN 1..n LOOP
+                    PERFORM nextval('ps');
+                END LOOP;
+                last := currval('ps');
+            END $$;
+            """, token);
+        Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT state = 'active' FROM worf.sequence_ranges WHERE sequence = 's1'::regclass", token),
+            "node_a drawing from a block of s1");
+        await using NpgsqlConnection looping = await nodeA.OpenAsync(Database, token);
+        await ExecuteAsync(looping, "SET log_min_messages = debug1", token);
+        int logpos = nodeA.ReadLog().Length;
+        await ExecuteAsync(looping, "CALL draw_ps(1000)", token);
+        int walked = nodeA.ReadLog()[logpos..].Split('\n').Count(line => line.Contains($"[{looping.ProcessID}]", StringComparison.Ordinal) &&
+            line.TrimEnd().EndsWith("walked a statement's plan to leave it alone", StringComparison.Ordinal));
+        Assert.AreEqual(1, walked, "the walks of the plan of a loop's 1,000 PERFORMs of a plain sequence");
+
+        _ = await nodeA.SafePsqlAsync(Database, "SELECT worf.enable_sequence_range('ps', participants := '{}', range_size := 100000)", token);
+        Assert.IsTrue(await nodeA.PollQueryUntilAsync(Database, "SELECT state = 'active' FROM worf.sequence_ranges WHERE sequence = 'ps'::regclass", token),
+            "node_a drawing from a block of ps");
+        long drawn;
+        await using (NpgsqlCommand draw = new("CALL draw_ps(10)", looping))
+        {
+            drawn = (long)(await draw.ExecuteScalarAsync(token))!;
+        }
+
+        Assert.AreEqual("t", await nodeA.SafePsqlAsync(Database,
+            string.Create(CultureInfo.InvariantCulture, $"SELECT {drawn} BETWEEN active_lo AND active_hi FROM worf.sequence_ranges WHERE sequence = 'ps'::regclass"), token),
+            $"the loop's last draw, {drawn}, from node_a's block of ps once worf manages it");
+    }
+
+    /// <summary>
     /// An INSERT of a few rows that draw, sent again with the same text, is kept, as a one-row one is, so that the guard
     /// doesn't check it as it starts each time, which cost INSERTs of two rows 1.1 times as long as over a plain sequence
     /// (3303): of 60 runs of each, node_a logs keeping an INSERT of two rows that draw, one of two rows whose default
