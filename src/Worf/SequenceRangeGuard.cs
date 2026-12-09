@@ -5908,15 +5908,22 @@ internal static partial class SequenceRangeGuard
     }
 
     // Finds PostgreSQL's nextval, and GuardedNextval as PostgreSQL calls it, once for the backend.
-    private static unsafe void ReadNextval()
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ReadNextval()
     {
         if (s_nextval == 0)
         {
-            FmgrInfo nextval = default;
-            NativeMethods.fmgr_info(NextvalOid, &nextval);
-            s_nextval = (nint)nextval.fn_addr.DangerousGetAddress();
-            s_guardedNextval = (nint)GuardedNextvalCallback.DangerousGetAddress();
+            ReadNextvalOnce();
         }
+    }
+
+    // Finds nextval's function and the guard's, once.
+    private static unsafe void ReadNextvalOnce()
+    {
+        FmgrInfo nextval = default;
+        NativeMethods.fmgr_info(NextvalOid, &nextval);
+        s_nextval = (nint)nextval.fn_addr.DangerousGetAddress();
+        s_guardedNextval = (nint)GuardedNextvalCallback.DangerousGetAddress();
     }
 
     // PGJIT_EXPR, from jit/jit.h: PostgreSQL compiles the statement's expressions, where it has a JIT provider.
@@ -6713,45 +6720,52 @@ internal static partial class SequenceRangeGuard
     private const int BracketBatch = 64;
 
     // Reads how the interpreter marks the steps a bracket adds, from an expression's state made of them.
-    private static unsafe bool ReadStepCodes()
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool ReadStepCodes()
     {
         if (!s_stepCodesRead)
         {
-            ExprState* made = (ExprState*)NativeMethods.palloc0((nuint)sizeof(ExprState));
-            made->type = NodeTag.T_ExprState;
-            made->steps = (ExprEvalStep*)NativeMethods.palloc0((nuint)(5 * sizeof(ExprEvalStep)));
-            made->steps_len = 5;
-            made->steps_alloc = 5;
-            made->steps[0].opcode = (long)ExprEvalOp.EEOP_PARAM_CALLBACK;
-            made->steps[1].opcode = (long)ExprEvalOp.EEOP_CONST;
-            made->steps[2].opcode = (long)ExprEvalOp.EEOP_CASE_TESTVAL;
-            made->steps[3].opcode = (long)ExprEvalOp.EEOP_NEXTVALUEEXPR;
-#if ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17
-            made->steps[4].opcode = (long)ExprEvalOp.EEOP_DONE;
-#else
-            made->steps[4].opcode = (long)ExprEvalOp.EEOP_DONE_RETURN;
-#endif
-            for (int i = 0; i < 5; i++)
-            {
-                made->steps[i].resvalue = &made->resvalue;
-                made->steps[i].resnull = &made->resnull;
-            }
-
-            NativeMethods.ExecReadyInterpretedExpr(made);
-            s_callbackCode = made->steps[0].opcode;
-            s_constantCode = made->steps[1].opcode;
-            s_valueCode = made->steps[2].opcode;
-            s_uncheckedCode = made->steps[3].opcode;
-            s_interpreter = (nint)made->evalfunc_private;
-            s_checksFirst = (nint)made->evalfunc.DangerousGetAddress();
-            s_currentUser = NativeLibrary.TryGetExport(NativeLibrary.GetMainProgramHandle(), "GetUserId", out nint currentUser)
-                ? (delegate* unmanaged[Cdecl, SuppressGCTransition]<uint>)currentUser : null;
-            NativeMethods.pfree(made->steps);
-            NativeMethods.pfree(made);
-            s_stepCodesRead = true;
+            ReadStepCodesOnce();
         }
 
         return s_interpreter != 0;
+    }
+
+    // Reads the step codes ReadStepCodes gives, once.
+    private static unsafe void ReadStepCodesOnce()
+    {
+        ExprState* made = (ExprState*)NativeMethods.palloc0((nuint)sizeof(ExprState));
+        made->type = NodeTag.T_ExprState;
+        made->steps = (ExprEvalStep*)NativeMethods.palloc0((nuint)(5 * sizeof(ExprEvalStep)));
+        made->steps_len = 5;
+        made->steps_alloc = 5;
+        made->steps[0].opcode = (long)ExprEvalOp.EEOP_PARAM_CALLBACK;
+        made->steps[1].opcode = (long)ExprEvalOp.EEOP_CONST;
+        made->steps[2].opcode = (long)ExprEvalOp.EEOP_CASE_TESTVAL;
+        made->steps[3].opcode = (long)ExprEvalOp.EEOP_NEXTVALUEEXPR;
+#if ANKUS_PG15 || ANKUS_PG16 || ANKUS_PG17
+        made->steps[4].opcode = (long)ExprEvalOp.EEOP_DONE;
+#else
+        made->steps[4].opcode = (long)ExprEvalOp.EEOP_DONE_RETURN;
+#endif
+        for (int i = 0; i < 5; i++)
+        {
+            made->steps[i].resvalue = &made->resvalue;
+            made->steps[i].resnull = &made->resnull;
+        }
+
+        NativeMethods.ExecReadyInterpretedExpr(made);
+        s_callbackCode = made->steps[0].opcode;
+        s_constantCode = made->steps[1].opcode;
+        s_valueCode = made->steps[2].opcode;
+        s_uncheckedCode = made->steps[3].opcode;
+        s_interpreter = (nint)made->evalfunc_private;
+        s_checksFirst = (nint)made->evalfunc.DangerousGetAddress();
+        s_currentUser = NativeLibrary.TryGetExport(NativeLibrary.GetMainProgramHandle(), "GetUserId", out nint currentUser)
+            ? (delegate* unmanaged[Cdecl, SuppressGCTransition]<uint>)currentUser : null;
+        NativeMethods.pfree(made->steps);
+        NativeMethods.pfree(made);
+        s_stepCodesRead = true;
     }
 
     // Whether the guard can put steps among an expression's: each of its steps is of a kind that goes on to the step
@@ -7370,6 +7384,7 @@ internal static partial class SequenceRangeGuard
     internal static unsafe bool KeptPlan(QueryDesc* queryDesc)
     {
         s_foundBeforeWalk = default;
+        s_foundByPlan = default;
         PlannedStmt* planned = queryDesc->plannedstmt;
         if ((s_settled.Count == 0 && s_lastByShape is null) || planned is null || planned->planTree is null ||
             planned->planTree->type is not (NodeTag.T_ModifyTable or NodeTag.T_Result or NodeTag.T_FunctionScan or NodeTag.T_ValuesScan))
@@ -7379,6 +7394,7 @@ internal static partial class SequenceRangeGuard
 
         if (s_settled.Count != 0 && s_settled.TryGetValue((nint)planned, out WorfSettledInsert? kept) && kept.Bound && kept.Tree == (nint)planned->planTree)
         {
+            s_foundByPlan = ((nint)queryDesc, kept);
             return true;
         }
 
@@ -7404,10 +7420,18 @@ internal static partial class SequenceRangeGuard
     // start finds nothing of that one's.
     private static (nint Query, WorfSettledInsert? Kept) s_foundBeforeWalk;
 
+    // The statement KeptPlan found by its plan's address, and what it found, which the same statement's start goes by
+    // without the lookup again: forgotten as s_foundBeforeWalk is.
+    private static (nint Query, WorfSettledInsert? Kept) s_foundByPlan;
+
     /// <summary>
-    /// Forgets the statement KeptPlan found by its shape, for one that starts without KeptPlan's look.
+    /// Forgets the statement KeptPlan found by its shape or its plan, for one that starts without KeptPlan's look.
     /// </summary>
-    internal static void ForgetFoundBeforeWalk() => s_foundBeforeWalk = default;
+    internal static void ForgetFoundBeforeWalk()
+    {
+        s_foundBeforeWalk = default;
+        s_foundByPlan = default;
+    }
 
     // What the last statement found by its shape went by, which the next is set against first.
     private static WorfSettledInsert? s_lastByShape;
@@ -7851,7 +7875,9 @@ internal static partial class SequenceRangeGuard
         bool textRead = false;
         bool samePlan = false;
         string found = FoundByPlan;
-        if (s_settled.TryGetValue((nint)planned, out WorfSettledInsert? kept) && kept.Tree == (nint)planned->planTree &&
+        WorfSettledInsert? kept = s_foundByPlan.Query == (nint)queryDesc ? s_foundByPlan.Kept : null;
+        s_foundByPlan = default;
+        if ((kept is not null || s_settled.TryGetValue((nint)planned, out kept)) && kept.Tree == (nint)planned->planTree &&
             kept.Text == ((nint)queryDesc->sourceText, planned->stmt_location, planned->stmt_len) && kept.Bound)
         {
             // A plan the entry is bound to is the plan kept, as the entry goes with the plan's memory: a loop's statement
@@ -8265,6 +8291,7 @@ internal static partial class SequenceRangeGuard
     /// </summary>
     /// <param name="queryDesc">The statement.</param>
     /// <returns>Whether it does.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool RunsSettled(nint queryDesc) => (queryDesc != 0 && queryDesc == s_soleRunning) || (s_settledRunning.Count != 0 && s_settledRunning.Contains(queryDesc));
 
     // The statement running alone that goes by what the guard kept of it, with its brackets the sole ones, kept apart
@@ -8478,14 +8505,21 @@ internal static partial class SequenceRangeGuard
     private static unsafe delegate* unmanaged[Cdecl, SuppressGCTransition]<MemoryContextData*, MemoryContextCallback*, void> s_resetRegistrar;
     private static bool s_resetRegistrarRead;
 
-    private static unsafe void ReadResetRegistrar()
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ReadResetRegistrar()
     {
         if (!s_resetRegistrarRead)
         {
-            s_resetRegistrar = NativeLibrary.TryGetExport(NativeLibrary.GetMainProgramHandle(), "MemoryContextRegisterResetCallback", out nint registrar)
-                ? (delegate* unmanaged[Cdecl, SuppressGCTransition]<MemoryContextData*, MemoryContextCallback*, void>)registrar : null;
-            s_resetRegistrarRead = true;
+            ReadResetRegistrarOnce();
         }
+    }
+
+    // Finds PostgreSQL's registrar of memory callbacks, once.
+    private static unsafe void ReadResetRegistrarOnce()
+    {
+        s_resetRegistrar = NativeLibrary.TryGetExport(NativeLibrary.GetMainProgramHandle(), "MemoryContextRegisterResetCallback", out nint registrar)
+            ? (delegate* unmanaged[Cdecl, SuppressGCTransition]<MemoryContextData*, MemoryContextCallback*, void>)registrar : null;
+        s_resetRegistrarRead = true;
     }
 
     // Forgets a statement that went by what the guard kept of it as its executor state's memory goes, as its end hook
@@ -8852,20 +8886,28 @@ internal static partial class SequenceRangeGuard
     private static unsafe delegate* unmanaged[Cdecl, SuppressGCTransition]<int> s_nestLevel;
     private static bool s_levelsRead;
 
-    private static unsafe void ReadLevels()
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ReadLevels()
     {
         if (!s_levelsRead)
         {
-            nint program = NativeLibrary.GetMainProgramHandle();
-            s_subtransactionId = NativeLibrary.TryGetExport(program, "GetCurrentSubTransactionId", out nint subtransaction)
-                ? (delegate* unmanaged[Cdecl, SuppressGCTransition]<uint>)subtransaction : null;
-            s_nestLevel = NativeLibrary.TryGetExport(program, "GetCurrentTransactionNestLevel", out nint level)
-                ? (delegate* unmanaged[Cdecl, SuppressGCTransition]<int>)level : null;
-            s_levelsRead = true;
+            ReadLevelsOnce();
         }
     }
 
+    // Finds the functions ReadLevels reads, once.
+    private static unsafe void ReadLevelsOnce()
+    {
+        nint program = NativeLibrary.GetMainProgramHandle();
+        s_subtransactionId = NativeLibrary.TryGetExport(program, "GetCurrentSubTransactionId", out nint subtransaction)
+            ? (delegate* unmanaged[Cdecl, SuppressGCTransition]<uint>)subtransaction : null;
+        s_nestLevel = NativeLibrary.TryGetExport(program, "GetCurrentTransactionNestLevel", out nint level)
+            ? (delegate* unmanaged[Cdecl, SuppressGCTransition]<int>)level : null;
+        s_levelsRead = true;
+    }
+
     // The subtransaction running, as GetCurrentSubTransactionId gives it.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static unsafe uint SubtransactionId()
     {
         ReadLevels();
@@ -8873,6 +8915,7 @@ internal static partial class SequenceRangeGuard
     }
 
     // How deep the subtransaction running is, as GetCurrentTransactionNestLevel gives it.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static unsafe int NestLevel()
     {
         ReadLevels();
@@ -8892,13 +8935,13 @@ internal static partial class SequenceRangeGuard
     // times.
     private static unsafe PGPROC* s_myProc;
 
-    private static unsafe PGPROC* MyProc()
-    {
-        if (s_myProc is null)
-        {
-            s_myProc = NativeGlobals.MyProc;
-        }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe PGPROC* MyProc() => s_myProc is not null ? s_myProc : ReadMyProc();
 
+    // Reads this backend's PGPROC, once.
+    private static unsafe PGPROC* ReadMyProc()
+    {
+        s_myProc = NativeGlobals.MyProc;
         return s_myProc;
     }
 
@@ -8910,20 +8953,28 @@ internal static partial class SequenceRangeGuard
     private static unsafe byte** s_searchPathText;
     private static bool s_globalsRead;
 
-    private static unsafe void ReadGlobals()
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ReadGlobals()
     {
         if (!s_globalsRead)
         {
-            nint program = NativeLibrary.GetMainProgramHandle();
-            s_creatingExtension = NativeLibrary.TryGetExport(program, "creating_extension", out nint creating) ? (bool*)creating : null;
-            s_xactReadOnly = NativeLibrary.TryGetExport(program, "XactReadOnly", out nint readOnly) ? (bool*)readOnly : null;
-            s_searchPathText = NativeLibrary.TryGetExport(program, "namespace_search_path", out nint path) ? (byte**)path : null;
-            s_globalsRead = true;
+            ReadGlobalsOnce();
         }
+    }
+
+    // Finds the globals ReadGlobals reads, once.
+    private static unsafe void ReadGlobalsOnce()
+    {
+        nint program = NativeLibrary.GetMainProgramHandle();
+        s_creatingExtension = NativeLibrary.TryGetExport(program, "creating_extension", out nint creating) ? (bool*)creating : null;
+        s_xactReadOnly = NativeLibrary.TryGetExport(program, "XactReadOnly", out nint readOnly) ? (bool*)readOnly : null;
+        s_searchPathText = NativeLibrary.TryGetExport(program, "namespace_search_path", out nint path) ? (byte**)path : null;
+        s_globalsRead = true;
     }
 
     // Whether a statement now writes nothing the guard counts: an extension's script runs, or the transaction is
     // read-only.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static unsafe bool Quiet()
     {
         ReadGlobals();
@@ -11005,13 +11056,12 @@ internal static partial class SequenceRangeGuard
 
     // Whether a statement that starts does so within another statement's run, or within a utility statement, as a
     // function's or a DO block's statements do.
-    private static bool Within()
-    {
-        if (s_commandDepth > 0)
-        {
-            return true;
-        }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool Within() => s_commandDepth > 0 || (s_scopes.Count > 0 && WithinScopes());
 
+    // Whether a run scope stands among the scopes, as Within has it.
+    private static bool WithinScopes()
+    {
         // A loop rather than a search with a delegate, which cost each statement that went by what the guard kept 120
         // instructions.
         for (int i = 0; i < s_scopes.Count; i++)
