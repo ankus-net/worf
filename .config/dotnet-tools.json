@@ -3,8 +3,11 @@
   "isRoot": true,
   "tools": {
     "ankus.tool": {
-      "version": "0.2.39",
-      "commands": ["ankus"]
+      "version": "0.2.41",
+      "commands": [
+        "ankus"
+      ],
+      "rollForward": false
     }
   }
 }
