@@ -14,6 +14,22 @@ on:
         description: Run the nightly configuration
         type: boolean
         default: false
+      profile:
+        description: Only profile the cost tests' statements on Windows, with eng/profile.cs and eng/etl.cs
+        type: boolean
+        default: false
+      platforms:
+        description: The platforms to test, as a JSON list, or empty for all three
+        type: string
+        default: ''
+      versions:
+        description: The PostgreSQL versions to test, as a JSON list, or empty for all five
+        type: string
+        default: ''
+      tests:
+        description: An MSTest filter of the tests to run, without the regression suite, or empty for each job's share
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -30,12 +46,14 @@ env:
 jobs:
   test:
     name: PostgreSQL ${{ matrix.postgresql }} on ${{ matrix.platform }}
+    if: inputs.profile != true
     strategy:
       fail-fast: false
       matrix:
         # Every push runs the suite on all three platforms, so the nightly run needs only Linux.
-        platform: ${{ fromJSON((github.event_name == 'schedule' || inputs.nightly == true) && '["linux-x64"]' || '["linux-x64", "osx-arm64", "win-x64"]') }}
-        postgresql: [15, 16, 17, 18, 19]
+        # A dispatched run may name its platforms, versions and tests, as a bisect on one platform does.
+        platform: ${{ fromJSON(inputs.platforms || ((github.event_name == 'schedule' || inputs.nightly == true) && '["linux-x64"]' || '["linux-x64", "osx-arm64", "win-x64"]')) }}
+        postgresql: ${{ fromJSON(inputs.versions || '[15, 16, 17, 18, 19]') }}
     runs-on: ${{ matrix.platform == 'linux-x64' && 'ubuntu-24.04' || matrix.platform == 'osx-arm64' && 'macos-15' || 'windows-2025' }}
     timeout-minutes: 30
     # Ankus keys compiled bindings by environment variables such as PATH and HOME, which Git Bash and PowerShell set
@@ -43,6 +61,14 @@ jobs:
     defaults:
       run:
         shell: bash
+    # The tests' nodes load the worf the build step publishes, rather than the test harness building and publishing it
+    # again in its own directories, which every node then waited for, and the tests run the worf_create_subscriber the
+    # job restored or published, rather than wait for a NativeAOT publish of their own.
+    env:
+      WORF_TEST_PUBLICATION: src/Worf/bin/ankus/pg${{ matrix.postgresql }}/${{ matrix.platform }}/Release
+      WORF_TEST_CREATE_SUBSCRIBER: artifacts/worf-create-subscriber/${{ matrix.platform }}
+      # Linux's PostgreSQL has its JIT provider, which the cost tests check it has, so that the compiled forms run.
+      WORF_TEST_JIT: ${{ matrix.platform == 'linux-x64' && '1' || '' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -52,16 +78,40 @@ jobs:
           postgresql: ${{ matrix.postgresql }}
           release: ${{ (github.event_name == 'schedule' || inputs.nightly == true) }}
 
-      # Generating and compiling the Ankus bindings for a PostgreSQL version takes about two minutes a build. The newest
-      # bindings for the Ankus SDK are restored, or else the newest for the version.
+      # Generating and compiling the Ankus bindings for a PostgreSQL version takes about two minutes a build. Ankus keeps
+      # a set for each environment, keyed by variables such as PATH and HOME, which a runner image's tools change, and
+      # by the PostgreSQL build, which the nightly run makes without assertions. Each image and build has bindings of its
+      # own in the cache, so that pruning one's leaves the others'. The newest for the image and Ankus SDK are restored,
+      # or else the newest for the Ankus SDK, or else the newest for the version.
+      - name: Key Ankus bindings
+        id: bindings
+        run: |
+          version='ankus-bindings-v2-${{ matrix.platform }}${{ (github.event_name == 'schedule' || inputs.nightly == true) && '-release' || '' }}-pg${{ matrix.postgresql }}'
+          {
+            echo "version=$version"
+            echo "sdk=$version-${{ hashFiles('global.json') }}"
+            echo "image=$version-${{ hashFiles('global.json') }}-$ImageOS-$ImageVersion"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Restore Ankus bindings
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/ankus-bindings
-          key: ankus-bindings-v2-${{ matrix.platform }}-pg${{ matrix.postgresql }}-${{ hashFiles('global.json') }}-${{ github.run_id }}
+          key: ${{ steps.bindings.outputs.image }}-${{ github.run_id }}
           restore-keys: |
-            ankus-bindings-v2-${{ matrix.platform }}-pg${{ matrix.postgresql }}-${{ hashFiles('global.json') }}-
-            ankus-bindings-v2-${{ matrix.platform }}-pg${{ matrix.postgresql }}-
+            ${{ steps.bindings.outputs.image }}-
+            ${{ steps.bindings.outputs.sdk }}-
+            ${{ steps.bindings.outputs.version }}-
+
+      # worf_create_subscriber doesn't depend on the PostgreSQL version, and its NativeAOT publish takes a minute or two,
+      # so each platform's is kept under the hash of what it's built from, and published again only when that changes.
+      - name: Restore worf_create_subscriber
+        id: tool
+        if: github.event_name != 'schedule' && inputs.nightly != true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.WORF_TEST_CREATE_SUBSCRIBER }}
+          key: worf-create-subscriber-${{ matrix.platform }}-${{ hashFiles('global.json', 'Directory.Build.props', 'Directory.Packages.props', 'src/Worf.CreateSubscriber/**', 'src/Worf/Fe.cs') }}
 
       - name: Build
         id: build
@@ -72,23 +122,41 @@ jobs:
           if grep -q "Managed binding compilation: built" "$RUNNER_TEMP/build.log"; then
             echo "compiled-bindings=true" >> "$GITHUB_OUTPUT"
           fi
+          if [ "${{ steps.tool.outcome }}" = success ] && [ "${{ steps.tool.outputs.cache-hit }}" != true ]; then
+            dotnet publish src/Worf.CreateSubscriber/Worf.CreateSubscriber.csproj -c Release -r ${{ matrix.platform }} -o "$WORF_TEST_CREATE_SUBSCRIBER"
+          fi
 
       # Bindings depend on the PostgreSQL symbols worf uses, so restored ones go stale when worf starts using another.
       # Main saves them again whenever its build compiles them, without the sets the build no longer uses: Ankus names
-      # each set by a 64-digit key and updates its time whenever a build uses it. Other branches and tags use main's
-      # rather than storing their own.
+      # each set by a 64-digit key and updates its time whenever a build uses it. A pull request saves the sets its build
+      # compiled too, under its own ref, which only its later runs read, so a PR that uses new symbols compiles them once
+      # rather than in every run until main has them; pruned to the sets the build used, they're tens of megabytes a
+      # job. Other branches and tags use main's rather than storing their own. Each image and build saves under its own
+      # key, so the sets pruned are only ones an earlier build of the same kind left.
       - name: Prune Ankus bindings
-        if: steps.build.outputs.compiled-bindings == 'true' && github.ref == 'refs/heads/main'
+        if: steps.build.outputs.compiled-bindings == 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'pull_request')
         run: |
           key=$(printf '[0-9A-F]%.0s' {1..64})
           find "$AnkusBindingCacheDirectory" -mindepth 1 -maxdepth 2 -name "$key*" ! -newer "$RUNNER_TEMP/build-start" -prune -exec rm -rf {} +
 
       - name: Save Ankus bindings
-        if: steps.build.outputs.compiled-bindings == 'true' && github.ref == 'refs/heads/main'
+        if: steps.build.outputs.compiled-bindings == 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'pull_request')
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/ankus-bindings
-          key: ankus-bindings-v2-${{ matrix.platform }}-pg${{ matrix.postgresql }}-${{ hashFiles('global.json') }}-${{ github.run_id }}
+          key: ${{ steps.bindings.outputs.image }}-${{ github.run_id }}
+
+      - name: Save worf_create_subscriber
+        if: steps.tool.outcome == 'success' && steps.tool.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'pull_request')
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.WORF_TEST_CREATE_SUBSCRIBER }}
+          key: ${{ steps.tool.outputs.cache-primary-key }}
+
+      # valgrind counts the instructions of a statement in a session that drew first, which time can't tell apart.
+      - name: Install valgrind
+        if: runner.os == 'Linux' && github.event_name != 'schedule' && inputs.nightly != true
+        run: sudo apt-get install -y --no-install-recommends valgrind || { sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind; }
 
       # The regression suite runs in the background of the multi-server tests' step. Run beside them while pgbench wrote
       # as fast as it could, pglogical's timing-sensitive regression tests failed; with pgbench's rate bounded they pass.
@@ -96,10 +164,13 @@ jobs:
       # backend creating a WAL segment there waits seconds, and an apply worker waiting that long misses t/040's 5-second
       # walsender timeout.
       - name: Run regression suite and multi-server tests
+        id: tests
         if: github.event_name != 'schedule' && inputs.nightly != true
         # A hang fails the step, rather than the job's timeout cancelling the job, so that its logs are saved. Each
-        # test also times out on its own, in tests/Worf.Tests/testconfig.json.
-        timeout-minutes: 12
+        # test also times out on its own, in tests/Worf.Tests/testconfig.json. A platform's jobs split the multi-server
+        # tests between them, as eng/share.cs picks, and every job runs the whole regression suite. A Linux job also
+        # counts instructions under callgrind, a minute and a half alone.
+        timeout-minutes: 20
         shell: bash
         env:
           # pglogical's t/040 writes for 120 seconds by default; a shorter run still resynchronizes during writes.
@@ -112,23 +183,32 @@ jobs:
           # Unbounded, pgbench takes every processor for its run, slowing the tests beside it; 300 transactions a second
           # still writes throughout each resynchronization.
           PGBENCH_RATE: '300'
+          TESTS: ${{ inputs.tests }}
         run: |
-          dotnet run eng/regress.cs -- --pg ${{ matrix.postgresql }} --no-build > "$RUNNER_TEMP/regress.log" 2>&1 &
-          regress=$!
+          mkdir -p artifacts
+          regress=
+          if [ -z "$TESTS" ]; then
+            dotnet run eng/regress.cs -- --pg ${{ matrix.postgresql }} --no-build > artifacts/regress.log 2>&1 &
+            regress=$!
+          fi
           status=0
           pgdata=()
           if [ "$RUNNER_OS" = Windows ]; then
             pgdata=(--pgdata 'D:\ankus\pgdata')
           fi
-          dotnet ankus test --pg ${{ matrix.postgresql }} -c Release "${pgdata[@]}" -- --project tests/Worf.Tests/Worf.Tests.csproj --output detailed || status=$?
-          if ! wait "$regress"; then
+          filter=${TESTS:-$(dotnet run eng/share.cs -- --pg ${{ matrix.postgresql }} --platform ${{ matrix.platform }} --run ${{ github.run_number }})}
+          dotnet ankus test --pg ${{ matrix.postgresql }} -c Release "${pgdata[@]}" -- --project tests/Worf.Tests/Worf.Tests.csproj --output detailed --filter "$filter" || status=$?
+          if [ -n "$regress" ] && ! wait "$regress"; then
             echo "::error::The regression suite failed."
             status=1
           fi
-          echo "::group::Regression suite"
-          cat "$RUNNER_TEMP/regress.log"
-          echo "::endgroup::"
           exit "$status"
+
+      # The suite's output gets a step of its own, which runs even when the step above times out, so that a hang still
+      # shows how far the suite got.
+      - name: Show regression suite output
+        if: always() && steps.tests.outcome != 'skipped' && !inputs.tests
+        run: cat artifacts/regress.log
 
       - name: Save regression results
         if: failure() || cancelled()
@@ -136,6 +216,7 @@ jobs:
         with:
           name: regression-${{ matrix.platform }}-pg${{ matrix.postgresql }}
           path: |
+            artifacts/regress.log
             src/Worf/pg_regress/results/
             src/Worf/pg_regress/regression.diffs
             artifacts/regress-home/clusters/*.log
@@ -173,5 +254,115 @@ jobs:
             src/Worf/pg_regress/results/
             src/Worf/pg_regress/regression.diffs
             artifacts/regress-home/clusters/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Profiles, on a hosted Windows runner as the jobs above run the cost tests, what a statement in worf's database costs
+  # beyond one in a database without worf: eng/profile.cs times and traces the statements with Windows Performance
+  # Recorder, which needs the runner's elevated session, and eng/etl.cs reads the traces. Only a dispatched run that
+  # asks for it profiles, and it runs nothing else.
+  profile:
+    name: Profile PostgreSQL 18 on win-x64
+    if: inputs.profile == true
+    runs-on: windows-2025
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup
+        with:
+          platform: win-x64
+          postgresql: 18
+          release: false
+
+      # PostgreSQL's Windows packages ship no symbols, so the profile builds the same release from source with Visual
+      # Studio's compiler, as debugoptimized, which writes PDBs beside the binaries, and registers it for worf's build,
+      # so that its difference names PostgreSQL's functions.
+      - name: Build PostgreSQL with symbols
+        shell: pwsh
+        run: |
+          $packaged = (Get-Content "$HOME/.ankus/config.json" | ConvertFrom-Json).pg18
+          $version = (& $packaged --version).Split(' ')[1]
+          Invoke-WebRequest "https://ftp.postgresql.org/pub/source/v$version/postgresql-$version.tar.bz2" -OutFile "$env:RUNNER_TEMP\postgresql.tar.bz2"
+          # Git's tar, first on the PATH, takes D:\ for a remote host.
+          & "$env:SystemRoot\System32\tar.exe" -xjf "$env:RUNNER_TEMP\postgresql.tar.bz2" -C "$env:RUNNER_TEMP"
+          python -m pip install --quiet meson ninja
+          choco install winflexbison3 --no-progress -y
+          $studio = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $prefix = "$env:RUNNER_TEMP\postgresql-symbols"
+          # Git's MSYS Perl, also on the PATH, rewrites the MSVC tools' /options as paths, and meson takes Strawberry's gcc
+          # unless it's told Visual Studio's compiler.
+          # cmd reads %PATH% as it parses the line, before vcvars64.bat sets it, so the line reads it as it runs.
+          cmd /V:ON /c "call `"$studio\VC\Auxiliary\Build\vcvars64.bat`" && set PATH=C:\Strawberry\perl\bin;!PATH! && set `"CC=cl`" && set `"CXX=cl`" && cd /d $env:RUNNER_TEMP\postgresql-$version && meson setup build --buildtype=debugoptimized --prefix=$prefix && ninja -C build install"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          dotnet ankus init --pg18 "$prefix\bin\pg_config.exe"
+          "POSTGRESQL_SYMBOLS=$prefix\bin" >> $env:GITHUB_ENV
+
+      - name: Build
+        run: dotnet ankus build --pg 18 --project src/Worf/Worf.csproj
+
+      # The cluster takes the settings the cost tests' nodes take, with worf loaded from the build's publication, and the
+      # databases the profile reads: worf's, with a managed sequence and a plain one, and one without worf.
+      - name: Start a cluster
+        run: |
+          bin=$(cygpath -u "$(dirname "$(jq -r '.pg18' "$HOME/.ankus/config.json")")")
+          echo "PGBIN=$bin" >> "$GITHUB_ENV"
+          publication=$(cygpath -m "$PWD/src/Worf/bin/ankus/pg18/win-x64/Release")
+          data="$RUNNER_TEMP/profile-data"
+          "$bin/initdb" -D "$data" -U postgres -A trust --no-sync > /dev/null
+          {
+            echo "port = 5790"
+            echo "listen_addresses = '127.0.0.1'"
+            echo "shared_preload_libraries = 'worf'"
+            echo "dynamic_library_path = '$publication;\$libdir'"
+            echo "extension_control_path = '$publication;\$system'"
+            echo "wal_level = logical"
+            echo "max_worker_processes = 16"
+            echo "synchronous_commit = off"
+            echo "autovacuum = off"
+            echo "worf.sequence_range_check_interval = 100"
+            echo "worf.sequence_range_exchange_interval = 500"
+          } >> "$data/postgresql.conf"
+          "$bin/pg_ctl" -D "$data" -l "$RUNNER_TEMP/profile-server.log" -w start
+          psql() { "$bin/psql" -h 127.0.0.1 -p 5790 -U postgres -qAt -v ON_ERROR_STOP=1 "$@"; }
+          psql -d postgres -c "CREATE DATABASE w" -c "CREATE DATABASE bare"
+          psql -d w -c "CREATE EXTENSION worf" \
+            -c "SELECT 1 FROM worf.create_node(node_name := 'profiled', dsn := 'host=127.0.0.1 port=5790 dbname=w user=postgres')" \
+            -c "CREATE SEQUENCE s1" -c "CREATE SEQUENCE plain_s" \
+            -c "CREATE TABLE dt_s1 (id bigint DEFAULT nextval('s1'), v int, w bigint)" \
+            -c "CREATE TABLE dt_plain_s (id bigint DEFAULT nextval('plain_s'), v int, w bigint)" \
+            -c "CREATE TABLE idt_s1 (id bigint GENERATED ALWAYS AS IDENTITY, v int)" \
+            -c "CREATE TABLE idt_plain_s (id bigint GENERATED ALWAYS AS IDENTITY, v int)" \
+            -c "SELECT 1 FROM worf.enable_sequence_range('s1', participants := '{}', range_size := 100000000)" \
+            -c "SELECT 1 FROM worf.enable_sequence_range('idt_s1_id_seq', participants := '{}', range_size := 1000000000)"
+          psql -d bare -c "CREATE SEQUENCE plain_s" -c "CREATE TABLE dt_plain_s (id bigint DEFAULT nextval('plain_s'), v int, w bigint)" \
+            -c "CREATE TABLE idt_plain_s (id bigint GENERATED ALWAYS AS IDENTITY, v int)"
+          for i in $(seq 1 50); do [ "$(psql -d w -c "SELECT bool_and(state = 'active') FROM worf.sequence_ranges")" = t ] && break; sleep 0.2; done
+
+      - name: Profile
+        run: dotnet run eng/profile.cs -- --port 5790 --output artifacts/profile
+
+      # The statements again as the cost tests run them, in new sessions, with each round's cycles.
+      - name: Profile as the tests run
+        run: dotnet run eng/profile.cs -- --port 5790 --output artifacts/profile --as-test
+
+      - name: Read the traces
+        run: dotnet run eng/etl.cs -- --traces artifacts/profile --symbols "$(cygpath -w "$PWD/src/Worf/bin/ankus/pg18/win-x64/Release");$POSTGRESQL_SYMBOLS"
+
+      - name: Save the traces
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: profile-win-x64-pg18
+          path: |
+            artifacts/profile/
+            src/Worf/bin/ankus/pg18/win-x64/Release/worf.dll
+            src/Worf/bin/ankus/pg18/win-x64/Release/worf.pdb
+            ${{ runner.temp }}/postgresql-symbols/bin/*.pdb
+            ${{ runner.temp }}/postgresql-symbols/bin/*.exe
+            ${{ runner.temp }}/profile-server.log
           if-no-files-found: ignore
           retention-days: 7
