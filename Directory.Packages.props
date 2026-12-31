@@ -5,6 +5,6 @@
   <ItemGroup>
     <PackageVersion Include="Ankus.Testing" Version="0.2.42" />
     <PackageVersion Include="Microsoft.Windows.EventTracing.Processing.All" Version="1.12.10" />
-    <PackageVersion Include="Npgsql" Version="10.0.3" />
+    <PackageVersion Include="Npgsql" Version="11.0.0" />
   </ItemGroup>
 </Project>
