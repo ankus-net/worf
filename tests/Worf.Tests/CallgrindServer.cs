@@ -40,10 +40,17 @@ internal sealed class CallgrindServer : IAsyncDisposable
         // The .NET runtime's collector reserves address space for its regions by the host's memory, more than valgrind
         // gives the process it runs on a host with plenty, where the server didn't start: Ankus starts its own servers
         // under valgrind with a range of 32 GB, which the wrapper sets too unless the environment does.
+        // pgstat_report_stat, which a backend calls between statements, and all it calls leave the counts. It checks the
+        // clock while any statistics wait to be reported and flushes them at most once a second, and PostgreSQL keeps
+        // I/O statistics, and from 18 each backend's own, whatever track_counts says. A statement under callgrind runs
+        // some 50 times as long as without it, so a flush lands in one session's count and not its twin's: on 19, a
+        // SELECT 1 after a draw from the managed sequence counted 100 instructions fewer than one after a draw from a
+        // plain sequence in one run, and 100 more in another, each an I/O flush. --toggle-collect turns collection off
+        // at the start unless --collect-atstart follows it.
         await File.WriteAllTextAsync(wrapper, $$"""
             #!/bin/sh
             [ -n "${DOTNET_GCRegionRange+set}" ] || export DOTNET_GCRegionRange={{GcRegionRange}}
-            exec {{valgrind}} --tool=callgrind --trace-children=yes --vgdb=no --dump-before={{Marker}} --callgrind-out-file={{counts.FullName}}/cg.%p {{node.ProgramPathOf("postgres")}} "$@"
+            exec {{valgrind}} --tool=callgrind --trace-children=yes --vgdb=no --dump-before={{Marker}} --toggle-collect=pgstat_report_stat --collect-atstart=yes --callgrind-out-file={{counts.FullName}}/cg.%p {{node.ProgramPathOf("postgres")}} "$@"
 
             """, cancellationToken);
         if (!OperatingSystem.IsWindows())

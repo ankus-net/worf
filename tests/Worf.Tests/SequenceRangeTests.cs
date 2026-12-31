@@ -6699,15 +6699,16 @@ public sealed partial class SequenceRangeTests
     ];
 
     /// <summary>
-    /// A SELECT 1 in a session that drew from a managed sequence first runs as many instructions as one in a session that
-    /// drew from a plain one (3703): after its first draw a session kept the guard's abort callbacks registered for good,
-    /// and every transaction after it called into worf at its end, twice, 244 instructions a SELECT 1 on a server
+    /// A SELECT 1 in a session that drew from a managed sequence first runs as many instructions as one in a session
+    /// that drew from a plain one (3703): after its first draw a session kept the guard's abort callbacks registered for
+    /// good, and every transaction after it called into worf at its end, twice, 244 instructions a SELECT 1 on a server
     /// without assertions, which time can't tell from a SELECT 1's 47,000. The node's server runs under callgrind for
     /// it, as CallgrindServer says: 100 and 400 SELECT 1s, each its own transaction, in a session that drew from either
     /// sequence first, set side by side, those in worf.so too. The other side draws from a plain sequence, so that
     /// PostgreSQL's caches of a sequence, which a server with assertions checks at every statement, are on both sides.
-    /// Statistics aren't counted, so that a flush of them, which comes as time passes, doesn't land in one session's
-    /// count alone. Linux alone, where valgrind runs, which CI installs.
+    /// Statistics aren't counted, and their report between statements, whose flushes come as time passes, leaves the
+    /// counts, as CallgrindServer says, so that a flush doesn't land in one session's count alone. Linux alone, where
+    /// valgrind runs, which CI installs.
     /// </summary>
     /// <returns>The test.</returns>
     [TestMethod]
@@ -6743,26 +6744,26 @@ public sealed partial class SequenceRangeTests
     }
 
     /// <summary>
-    /// The instructions worf adds to a statement stay under ceilings that #39's merge commit set, its own counts on
-    /// each version plus 3%: worf's extra instructions a statement over a database of the same server without worf, and
-    /// the instructions worf.so runs, for SELECT 1, a new-text SELECT nextval and a one-row INSERT of a new number over
-    /// a plain sequence and over a managed one, an iteration of a DO block of one-row INSERTs over a managed sequence
-    /// and a row of an INSERT ... SELECT into an identity column whose sequence is managed. Wall time can't gate worf's
+    /// The instructions worf adds to a statement stay under ceilings that #39's merge commit set, its own counts on each
+    /// version plus 3%: worf's extra instructions a statement over a database of the same server without worf, and the
+    /// instructions worf.so runs, for SELECT 1, a new-text SELECT nextval and a one-row INSERT of a new number over a
+    /// plain sequence and over a managed one, an iteration of a DO block of one-row INSERTs over a managed sequence and
+    /// a row of an INSERT ... SELECT into an identity column whose sequence is managed. Wall time can't gate worf's
     /// cost: the hosted runners' four-processor VMs ran a new-text SELECT nextval over a managed sequence 1.12 to 1.23
     /// times as long as without worf where a desktop Ryzen 9950X ran the same code 1.03 to 1.08 times as long. The
     /// node's server runs under callgrind, as CallgrindServer says: each form's 100 statements and 400, or iterations,
     /// or 1,000 rows and 4,000, in a session of each side in turn, the difference a unit's. The counts leave out what a
     /// build with assertions, as CI's, does to check and scribble on memory, which a build without them doesn't and
     /// which drifts by a thousand instructions a statement from one session to the next, and the C library's copies of
-    /// its string and memory functions, which it picks by the processor it runs on: worf's extra instructions drifted
-    /// by up to 10% between runs of one commit on CI's runners, as their processors differ. The range worker checks the
+    /// its string and memory functions, which it picks by the processor it runs on: worf's extra instructions drifted by
+    /// up to 10% between runs of one commit on CI's runners, as their processors differ. The range worker checks the
     /// sequences only every ten minutes meanwhile, so that its writes don't land in one session's count alone, and
-    /// statistics aren't counted. A form over its ceilings is counted again, three times at most, before it counts as
-    /// over. Ceilings hold for the build they were counted on, as its version() and debug_assertions tell it: on
-    /// another, each form is counted twice and the counts and the ceilings they'd give are told, and the test fails in
-    /// CI, so that a change to CI's PostgreSQL has its ceilings counted again, and ends inconclusive elsewhere. The
-    /// test runs alone, as valgrind's load would slow the tests beside it. Linux alone, where valgrind runs, which CI
-    /// installs, on every version.
+    /// statistics aren't counted, and their report between statements leaves the counts, as CallgrindServer says. A form
+    /// over its ceilings is counted again, three times at most, before it counts as over. Ceilings hold for the build
+    /// they were counted on, as its version() and debug_assertions tell it: on another, each form is counted twice and
+    /// the counts and the ceilings they'd give are told, and the test fails in CI, so that a change to CI's PostgreSQL
+    /// has its ceilings counted again, and ends inconclusive elsewhere. The test runs alone, as valgrind's load would
+    /// slow the tests beside it. Linux alone, where valgrind runs, which CI installs, on every version.
     /// </summary>
     /// <returns>The test.</returns>
     [TestMethod]
