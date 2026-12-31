@@ -20,14 +20,19 @@ public sealed class PreloadCostTests
     /// <summary>
     /// Statements in a database without worf, on a server with worf in shared_preload_libraries, cost what they cost on
     /// a server that doesn't load worf, less than 1.25 times as long, a bound that catches a gross regression, and the
-    /// loop below less than 1.1 times: SELECT 1, a SELECT of a new constant each time, a
-    /// read and an update of a row by its key, a one-row INSERT and SELECT nextval, each sent 500 times a round, and a
-    /// DO block that reads a row into a variable 1,000 times, sent 3 times. They took 1.3 to 1.6 times as long, and the
-    /// DO block 2.45 to 2.65 times (3400): worf's executor hooks ran for each statement and called PostgreSQL's
-    /// executor back through Ankus. Each form runs in sessions of its own on each server in turn, a round's statements
-    /// sent at once, each its own transaction, and the median of its eight rounds, each against the other server's
-    /// beside it, counts, after two that warm the sessions up. A form is measured again in sessions opened the other way
-    /// round, four times at most, before it counts as slow. The test's threads stay on one processor as it measures, as
+    /// loop below less than 1.1 times: SELECT 1, a SELECT of a new constant each time, a read and an update of a row by
+    /// its key, a one-row INSERT and SELECT nextval, each sent 500 times a round, and a DO block that reads a row into a
+    /// variable 1,000 times, sent 3 times. They took 1.3 to 1.6 times as long, and the DO block 2.45 to 2.65 times
+    /// (3400): worf's executor hooks ran for each statement and called PostgreSQL's executor back through Ankus. Each
+    /// form runs in sessions of its own on each server in turn, a round's statements sent at once, each its own
+    /// transaction, and the median of its eight rounds, each against the other server's beside it, counts, after two
+    /// that warm the sessions up. A form is measured again, four times at most, on both servers started again and in
+    /// sessions opened the other way round, and counts as slow when every attempt measures it so. On some of CI's Linux
+    /// runners a server runs the DO block at one of two speeds, about 33 or 39 ms of CPU a block, the same in every
+    /// session until it stops, whether it loads worf or not: three servers on 19, one loading worf, started six times,
+    /// had two without worf measure the loop 0.84 to 0.86 times as long as each other in three of the six, and the one
+    /// loading worf 1.17 and 1.19 times as long as one without it in a fourth, where a CI run's five attempts on the
+    /// same two servers had all measured it 1.18 times. The test's threads stay on one processor as it measures, as
     /// OneProcessor says. Commits don't wait for the disk. The test runs alone, as other tests' load hides the
     /// difference, and on every version.
     /// </summary>
@@ -80,6 +85,23 @@ public sealed class PreloadCostTests
             (BackendUse Loading, BackendUse Bare) used = default;
             for (int attempt = 0; attempt < 5 && (attempt == 0 || Median(paired) >= bound); attempt++)
             {
+                // A server runs the loop at one of two speeds for as long as it runs, on some of CI's Linux runners, as
+                // the summary says, so a form measured again is measured on both servers started again, and by that
+                // attempt's rounds alone.
+                if (attempt > 0)
+                {
+                    foreach (TestNode node in new[] { loading, bare })
+                    {
+                        await node.StopAsync("fast", token);
+                        await node.StartServerAsync(token);
+                    }
+
+                    paired.Clear();
+                    loaded = TimeSpan.MaxValue;
+                    without = TimeSpan.MaxValue;
+                    used = default;
+                }
+
                 // The sessions open in turns, so that where the host runs the session it starts first falls to each side in
                 // turn.
                 NpgsqlConnection first = await (attempt % 2 == 0 ? loading : bare).OpenAsync(Database, token);
