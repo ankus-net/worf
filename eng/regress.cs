@@ -59,11 +59,7 @@ File.Copy(Path.Join(userHome, "config.json"), Path.Join(home, "config.json"));
 
 // The copied configuration gives the cluster the port of the account's own development server for this major, which
 // may be running, so the cluster takes a port the system reports free.
-TcpListener probe = new(IPAddress.Loopback, 0);
-probe.Start();
-IPEndPoint endpoint = (IPEndPoint)probe.LocalEndpoint;
-string port = endpoint.Port.ToString(CultureInfo.InvariantCulture);
-probe.Stop();
+string port = FreePort();
 
 List<string> settings =
 [
@@ -218,4 +214,12 @@ static string Capture(string fileName, IEnumerable<string> arguments)
     }
 
     return output;
+}
+
+static string FreePort()
+{
+    using TcpListener probe = new(IPAddress.Loopback, 0);
+    probe.Start();
+    IPEndPoint endpoint = (IPEndPoint)probe.LocalEndpoint;
+    return endpoint.Port.ToString(CultureInfo.InvariantCulture);
 }
