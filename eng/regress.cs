@@ -5,6 +5,8 @@
 
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 
 string? major = null;
 string? filter = null;
@@ -54,6 +56,14 @@ if (Directory.Exists(home))
 
 Directory.CreateDirectory(home);
 File.Copy(Path.Join(userHome, "config.json"), Path.Join(home, "config.json"));
+
+// The copied configuration gives the cluster the port of the account's own development server for this major, which
+// may be running, so the cluster takes a port the system reports free.
+TcpListener probe = new(IPAddress.Loopback, 0);
+probe.Start();
+IPEndPoint endpoint = (IPEndPoint)probe.LocalEndpoint;
+string port = endpoint.Port.ToString(CultureInfo.InvariantCulture);
+probe.Stop();
 
 List<string> settings =
 [
@@ -105,7 +115,8 @@ if (Capture(postgres, ["--describe-config"]).Split('\n').Any(static line => line
 
 List<string> arguments =
 [
-    "ankus", "regress", "--pg", major, "--home", home, "--project", Path.Join(root, "src", "Worf", "Worf.csproj"),
+    "ankus", "regress", "--pg", major, "--home", home, "--port", port,
+    "--project", Path.Join(root, "src", "Worf", "Worf.csproj"),
     "--database", "regression", "--psql-verbosity", "default", "--repeat", repeat.ToString(CultureInfo.InvariantCulture),
 ];
 foreach (string setting in settings)
