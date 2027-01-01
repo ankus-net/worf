@@ -16,6 +16,17 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Check the runner's Ankus home (self-hosted)
+      # PostgreSQL builds and test clusters go in the Ankus home that a self-hosted runner's .env sets, so they never
+      # touch the home of the account the runner runs as, which may be someone's own.
+      if: runner.environment == 'self-hosted'
+      shell: bash
+      run: |
+        if [ -z "${ANKUS_HOME:-}" ]; then
+          echo "::error::A self-hosted runner must set ANKUS_HOME in its .env."
+          exit 1
+        fi
+
     - name: Select LLVM and diff, and keep .NET on the fast drive (Windows)
       if: runner.os == 'Windows'
       shell: bash
@@ -53,7 +64,7 @@ runs:
         echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
 
     - name: Install LLVM and PostgreSQL build dependencies (macOS)
-      if: runner.os == 'macOS'
+      if: runner.os == 'macOS' && runner.environment == 'github-hosted'
       env:
         HOMEBREW_NO_AUTO_UPDATE: '1'
       shell: bash
@@ -63,6 +74,25 @@ runs:
         if brew list --versions llvm@18 > /dev/null; then brew uninstall --ignore-dependencies llvm@18; fi
         brew install llvm@20 icu4c pkg-config
         echo "$(brew --prefix llvm@20)/bin" >> "$GITHUB_PATH"
+
+    - name: Check LLVM and PostgreSQL build dependencies (self-hosted macOS)
+      # A self-hosted Mac is also someone's own machine, so its Homebrew is left alone and only checked.
+      if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+      shell: bash
+      run: |
+        brew=$(command -v brew || echo /opt/homebrew/bin/brew)
+        prefix=$("$brew" --prefix)
+        for formula in llvm@20 pkgconf; do
+          if ! "$brew" list --versions "$formula" > /dev/null; then
+            echo "::error::This runner needs Homebrew's $formula."
+            exit 1
+          fi
+        done
+        if ! ls -d "$prefix"/opt/icu4c* > /dev/null 2>&1; then
+          echo "::error::This runner needs Homebrew's icu4c."
+          exit 1
+        fi
+        echo "$("$brew" --prefix llvm@20)/bin" >> "$GITHUB_PATH"
 
     - name: Keep PostgreSQL and temporary files on the fast drive (Windows)
       # Every PostgreSQL backend on Windows is a new process that loads the installation's binaries, so they belong
@@ -93,7 +123,8 @@ runs:
     # and Ankus's build of it, so that a new minor release, which ankus init downloads, is saved too. The newest
     # installation for the Ankus version is restored, or else the newest for the major version: an Ankus update starts
     # from the last installation, which ankus init reuses when the update leaves its build alone, rather than
-    # downloading or building PostgreSQL again.
+    # downloading or building PostgreSQL again. A self-hosted runner keeps its installations in its own Ankus home
+    # between jobs, so only hosted runners restore, prune and save them.
     - name: Key PostgreSQL
       id: postgresql-keys
       shell: bash
@@ -104,6 +135,7 @@ runs:
 
     - name: Restore PostgreSQL
       id: postgresql-cache
+      if: runner.environment == 'github-hosted'
       uses: actions/cache/restore@v6
       with:
         path: ~/.ankus/postgres
@@ -149,14 +181,14 @@ runs:
     # installations, hundreds of megabytes each and only downloaded, would crowd main's out of the cache.
     - name: Prune PostgreSQL
       # An installation ankus init replaced stays beside the new one.
-      if: (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && runner.os != 'Windows')) && steps.postgresql-cache.outputs.cache-matched-key != steps.postgresql.outputs.key
+      if: runner.environment == 'github-hosted' && (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && runner.os != 'Windows')) && steps.postgresql-cache.outputs.cache-matched-key != steps.postgresql.outputs.key
       shell: bash
       env:
         INSTALLATION: ${{ steps.postgresql.outputs.directory }}
       run: find ~/.ankus/postgres -mindepth 1 -maxdepth 1 -type d ! -name "$INSTALLATION" -prune -exec rm -rf {} +
 
     - name: Save PostgreSQL
-      if: (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && runner.os != 'Windows')) && steps.postgresql-cache.outputs.cache-matched-key != steps.postgresql.outputs.key
+      if: runner.environment == 'github-hosted' && (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && runner.os != 'Windows')) && steps.postgresql-cache.outputs.cache-matched-key != steps.postgresql.outputs.key
       uses: actions/cache/save@v6
       with:
         path: ~/.ankus/postgres

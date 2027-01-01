@@ -54,8 +54,11 @@ jobs:
         # A dispatched run may name its platforms, versions and tests, as a bisect on one platform does.
         platform: ${{ fromJSON(inputs.platforms || ((github.event_name == 'schedule' || inputs.nightly == true) && '["linux-x64"]' || '["linux-x64", "osx-arm64", "win-x64"]')) }}
         postgresql: ${{ fromJSON(inputs.versions || '[15, 16, 17, 18, 19]') }}
-    runs-on: ${{ matrix.platform == 'linux-x64' && 'ubuntu-24.04' || matrix.platform == 'osx-arm64' && 'macos-15' || 'windows-2025' }}
-    timeout-minutes: 30
+    # macOS runs on a self-hosted Mac, whose runners for each repository take one job at a time between them, since two
+    # test suites at once run it out of memory. A job can wait there for another repository's job, which takes up to 2
+    # hours, so its limit covers that wait as well as its own 30 minutes.
+    runs-on: ${{ matrix.platform == 'linux-x64' && 'ubuntu-24.04' || matrix.platform == 'osx-arm64' && 'worf-macos-arm64' || 'windows-2025' }}
+    timeout-minutes: ${{ matrix.platform == 'osx-arm64' && 150 || 30 }}
     # Ankus keys compiled bindings by environment variables such as PATH and HOME, which Git Bash and PowerShell set
     # differently on Windows, so the tests reuse the build's bindings only when every step runs in the same shell.
     defaults:
